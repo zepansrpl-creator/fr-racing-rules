@@ -58,12 +58,15 @@ local function setup(sessionType, serverCfg, setupValues, compound)
     forceUserBrakesFor = function() env.brakes = env.brakes + 1 end,
   }
   web = {
-    request = function(method, url, _, body, cb)
+    request = function(method, url, hdr, body, cb)
       if DOWN then cb('offline', nil) return end
+      env.requests = (env.requests or 0) + 1
+      if hdr['X-FRR-Key'] ~= 'k' then cb(nil, { status = 403, body = '' }) return end
       local key = url:match('/v1/(.+)$')
       if method == 'PUT' then DB[key] = body; cb(nil, { status = 200, body = '' })
       elseif method == 'GET' then
         if not key:find('/') then
+          env.lists = (env.lists or 0) + 1
           local list = {}
           for k, v in pairs(DB) do if k:sub(1, #key + 1) == key .. '/' then list[#list + 1] = v end end
           cb(nil, { status = 200, body = '[' .. table.concat(list, ',') .. ']' })
@@ -86,6 +89,7 @@ local function setup(sessionType, serverCfg, setupValues, compound)
   local c = serverCfg or {}
   if c.STORE_URL == nil then c.STORE_URL = 'https://db.example' end
   if c.EVENT_ID == nil then c.EVENT_ID = 'weekend-1' end
+  if c.STORE_KEY == nil then c.STORE_KEY = 'k' end
   if c.LANGUAGE == nil then c.LANGUAGE = 'PL' end
   env.welcome('', { get = function(_, section, key, def)
     if section == 'FR_RACING_RULES' and c[key] ~= nil then return c[key] end
@@ -238,11 +242,36 @@ DOWN = false
 frames(60)
 check('S8: po powrocie bazy dane zapisane', dbRec() ~= nil)
 
----------------------------------------------------------------- S9: brak adresu bazy
-setup(2, { STORE_URL = '' })
+---------------------------------------------------------------- S9: brak klucza bazy / zły klucz
+setup(2, { STORE_KEY = '' })
 frames(20)
 openWindow('FR Racing Rules')
-check('S9: informacja o braku adresu', drawnHas('brak adresu'))
+check('S9: informacja o braku klucza', drawnHas('Baza: brak klucza') and drawnHas('STORE_KEY'))
+check('S9: bez klucza brak zapytań', (env.requests or 0) == 0)
+setup(2, { STORE_KEY = 'zly' })
+frames(20)
+openWindow('FR Racing Rules')
+check('S9: zły klucz rozpoznany', drawnHas('Baza: zły klucz'))
+local reqs = env.requests
+frames(300) -- 30 s
+check('S9: przy złym kluczu bez ciągłych ponowień', env.requests == reqs)
+check('S9: domyślny adres bazy autora', (function()
+  FRR_TEST = true; local LL = dofile('fr_racing_rules.lua'); FRR_TEST = nil
+  return LL.readConfig(nil).STORE_URL == 'https://frr.zepansrpl.workers.dev'
+end)())
+
+---------------------------------------------------------------- S12: panel admina odświeża się tylko przy otwarciu
+setup(2)
+frames(70)
+env.lists = 0
+for _ = 1, 400 do openWindow('FR Racing Rules – admin'); frame(100) end -- 40 s otwarty
+check('S12: jedno zapytanie przy otwarciu', env.lists == 1)
+frames(50)                                                                  -- zamknięty 5 s
+openWindow('FR Racing Rules – admin')
+check('S12: ponowne otwarcie = odświeżenie', env.lists == 2)
+env.buttons = { ['Odśwież'] = true }; openWindow('FR Racing Rules – admin'); env.buttons = {}
+check('S12: przycisk Odśwież', env.lists == 3)
+check('S12: panel pokazuje kierowcę', drawnHas('Kierowca'))
 
 ---------------------------------------------------------------- S10: dołączenie w trakcie wyścigu
 DB['weekend-1/7656'] = quali

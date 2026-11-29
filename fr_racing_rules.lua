@@ -6,7 +6,7 @@
 -- requires the author's written permission. See LICENSE: github.com/zepansrpl-creator/fr-racing-rules
 -- Konfiguracja: sekcja [FR_RACING_RULES] w CSP Extra Options serwera (patrz README.md).
 
-local VERSION = '0.1.0'
+local VERSION = '0.2.0'
 
 -------------------------------------------------------------------------------
 -- 1. Czysta logika (testowana poza grą)
@@ -17,8 +17,8 @@ L.VERSION = VERSION
 
 L.DEFAULTS = {
   LANGUAGE = 'EN',             -- EN albo PL (kierowca może przełączyć u siebie)
-  STORE_URL = '',              -- adres bazy (Cloudflare Worker), bez ukośnika na końcu
-  STORE_KEY = '',              -- klucz zapisu do bazy (taki sam jak w Workerze)
+  STORE_URL = 'https://frr.zepansrpl.workers.dev', -- adres bazy (wspólna baza autora albo własny Worker)
+  STORE_KEY = '',              -- klucz serwera do bazy (od autora albo FRR_KEY własnego Workera)
   EVENT_ID = '',               -- nazwa weekendu, taka sama w treningu, kwalifikacjach i wyścigu
   PARC_FERME = 1,              -- 1: start wyścigu na oponach z kwalifikacji
   SETUP_LOCK = 1,              -- 1: w wyścigu setup z kwalifikacji
@@ -280,6 +280,11 @@ function L.eventId(cfg, serverName, track, dateStr)
   return L.slug(tostring(serverName) .. '-' .. tostring(track) .. '-' .. tostring(dateStr))
 end
 
+-- Czy baza jest skonfigurowana (adres i klucz).
+function L.storeConfigured(cfg)
+  return cfg.STORE_URL ~= '' and L.trim(cfg.STORE_KEY) ~= ''
+end
+
 function L.readConfig(getter)
   local cfg = {}
   for k, v in pairs(L.DEFAULTS) do
@@ -308,7 +313,8 @@ L.TEXT = {
     pfApplied = 'Parc fermé: opony z kwalifikacji (%s, %.1f km)',
     pfNone = 'Brak czasu z kwalifikacji – nowe opony',
     pfWrongCompound = 'Parc fermé: załóż mieszankę %s (z kwalifikacji)',
-    storeOff = 'Brak adresu bazy (STORE_URL) – zasady weekendu nie działają',
+    storeOff = 'Brak klucza bazy (STORE_KEY) – zasady weekendu nie działają',
+    storeBadKeyInfo = 'Baza odrzuciła klucz (STORE_KEY) – sprawdź klucz w konfiguracji serwera',
     storeErr = 'Brak połączenia z bazą FR Racing Rules – ponawiam',
     newSet = 'Nowy komplet opon %s · zostało: %s',
     limitReached = 'LIMIT KOMPLETÓW OPON %s – wybierz używany komplet w oknie „FR Racing Rules”',
@@ -321,7 +327,7 @@ L.TEXT = {
     adminTitle = 'FR Racing Rules – admin',
     event = 'Weekend: %s',
     store = 'Baza: %s',
-    storeOk = 'połączono', storeWait = 'łączenie…', storeNone = 'brak adresu', storeFail = 'błąd',
+    storeOk = 'połączono', storeWait = 'łączenie…', storeNone = 'brak klucza', storeFail = 'błąd', storeBadKey = 'zły klucz',
     session = 'Sesja: %s',
     sesNames = { [1] = 'trening', [2] = 'kwalifikacje', [3] = 'wyścig' },
     best = 'Najlepsze okrążenie: %s na %s',
@@ -349,7 +355,8 @@ L.TEXT = {
     pfApplied = 'Parc fermé: qualifying tyres (%s, %.1f km)',
     pfNone = 'No qualifying time – new tyres',
     pfWrongCompound = 'Parc fermé: fit the %s compound (from qualifying)',
-    storeOff = 'No database address (STORE_URL) – weekend rules are off',
+    storeOff = 'No database key (STORE_KEY) – weekend rules are off',
+    storeBadKeyInfo = 'The database rejected the key (STORE_KEY) – check the key in the server config',
     storeErr = 'No connection to the FR Racing Rules database – retrying',
     newSet = 'New tyre set %s · left: %s',
     limitReached = 'TYRE SET LIMIT %s – choose a used set in the “FR Racing Rules” window',
@@ -362,7 +369,7 @@ L.TEXT = {
     adminTitle = 'FR Racing Rules – admin',
     event = 'Weekend: %s',
     store = 'Database: %s',
-    storeOk = 'connected', storeWait = 'connecting…', storeNone = 'no address', storeFail = 'error',
+    storeOk = 'connected', storeWait = 'connecting…', storeNone = 'no key', storeFail = 'error', storeBadKey = 'wrong key',
     session = 'Session: %s',
     sesNames = { [1] = 'practice', [2] = 'qualifying', [3] = 'race' },
     best = 'Best lap: %s on %s',
@@ -445,7 +452,7 @@ local prevKm = nil
 local ignoreResetUntil = 0   -- po naszym ustawieniu opon ignorujemy „wymianę”
 local pendingNew = nil       -- nowy komplet ponad limit: kierowca musi wybrać używany
 local race = { applied = false, pitStart = false, setupDiff = {}, startHandled = false }
-local adminList = { at = -100, items = {}, state = 'none' }
+local adminList = { at = -100, items = {}, state = 'none', lastDraw = -100 }
 
 local function mySteam()
   local ok, id = pcall(ac.getUserSteamID)
@@ -496,7 +503,7 @@ local function headers()
 end
 
 local function saveRecord()
-  if cfg.STORE_URL == '' or not rec then return end
+  if not L.storeConfigured(cfg) or not rec then return end
   store.lastPut = gameS()
   store.dirty = false
   rec.name = ac.getDriverName(0)
@@ -505,7 +512,7 @@ local function saveRecord()
   web.request('PUT', storeBase() .. '/' .. mySteam(), headers(), body, function(err, res)
     if err or not res or (res.status or 0) >= 300 then
       store.dirty = true
-      store.state = 'fail'
+      store.state = (res and res.status == 403) and 'badkey' or 'fail'
       log('zapis nieudany: ' .. tostring(err or (res and res.status)))
     else
       store.state = 'ok'
@@ -518,12 +525,13 @@ local function markDirty() store.dirty = true end
 local onRecordLoaded -- niżej
 
 local function loadRecord()
-  if cfg.STORE_URL == '' then store.state = 'none' return end
+  if not L.storeConfigured(cfg) then store.state = 'none' return end
   store.lastTry = gameS()
   store.state = store.state == 'ok' and 'ok' or 'wait'
   local key = eventId() .. '/' .. mySteam() .. '#' .. sesIndex
   web.request('GET', storeBase() .. '/' .. mySteam(), headers(), nil, function(err, res)
     if err or not res then store.state = 'fail' return end
+    if res.status == 403 then store.state = 'badkey' return end
     if res.status == 404 then
       rec = rec or { sets = {} }
     elseif res.status and res.status < 300 then
@@ -540,7 +548,7 @@ local function loadRecord()
 end
 
 local function loadAdminList()
-  if cfg.STORE_URL == '' then return end
+  if not L.storeConfigured(cfg) then return end
   adminList.at = gameS()
   adminList.state = 'wait'
   web.request('GET', storeBase(), headers(), nil, function(err, res)
@@ -756,9 +764,10 @@ function script.update()
     if rec and store.dirty then saveRecord() end
     resetSession()
   end
-  if cfg.STORE_URL == '' then store.state = 'none' return end
+  if not L.storeConfigured(cfg) then store.state = 'none' return end
   if not rec then
-    if gameS() - store.lastTry > 5 then loadRecord() end
+    -- ponawianie: co 5 s, a przy złym kluczu co minutę
+    if gameS() - store.lastTry > (store.state == 'badkey' and 60 or 5) then loadRecord() end
     return
   end
   if sesType == L.SES.RACE then
@@ -804,11 +813,13 @@ end
 
 local function driverUI()
   ui.text(T('event', eventId()))
-  local st = ({ ok = T('storeOk'), wait = T('storeWait'), none = T('storeNone'), fail = T('storeFail') })[store.state]
+  local st = ({ ok = T('storeOk'), wait = T('storeWait'), none = T('storeNone'), fail = T('storeFail'),
+    badkey = T('storeBadKey') })[store.state]
   ui.text(T('store', st or '?'))
   local names = L.text(lang, 'sesNames')
   ui.text(T('session', names[sesType] or '?'))
   if store.state == 'none' then ui.textWrapped(T('storeOff')) end
+  if store.state == 'badkey' then ui.textWrapped(T('storeBadKeyInfo')) end
   if not rec then return end
   if rec.best then ui.text(T('best', L.formatLap(rec.best.ms), tostring(rec.best.c))) else ui.text(T('noBest')) end
   if sesType == L.SES.RACE then
@@ -839,7 +850,10 @@ end
 local function adminUI()
   ui.text('v' .. VERSION)
   ui.text(T('event', eventId()))
-  if ui.button(T('refresh')) or gameS() - adminList.at > 30 then loadAdminList() end
+  -- odświeżanie tylko przy otwarciu okna i na przycisk (każde to zapytanie do bazy)
+  local opened = gameS() - adminList.lastDraw > 2
+  adminList.lastDraw = gameS()
+  if ui.button(T('refresh')) or opened then loadAdminList() end
   ui.text(T('drivers', #adminList.items))
   for _, r in ipairs(adminList.items) do
     local pf = L.parcFermeSet(r)
