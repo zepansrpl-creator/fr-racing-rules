@@ -5,26 +5,42 @@ local function check(name, cond)
 end
 
 -- proste typy CSP
-function vec2(x, y) return { x = x or 0, y = y or 0 } end
+local V = {}
+V.__index = V
+function vec2(x, y) return setmetatable({ x = x or 0, y = y or 0 }, V) end
+local function vv(b) if type(b) == 'number' then return vec2(b, b) end return b end
+V.__add = function(a, b) a, b = vv(a), vv(b) return vec2(a.x + b.x, a.y + b.y) end
+V.__sub = function(a, b) a, b = vv(a), vv(b) return vec2(a.x - b.x, a.y - b.y) end
+V.__mul = function(a, b) a, b = vv(a), vv(b) return vec2(a.x * b.x, a.y * b.y) end
+V.__div = function(a, b) a, b = vv(a), vv(b) return vec2(a.x / b.x, a.y / b.y) end
+local WALL = 1000000   -- zegar ścienny (nie zeruje się przy ponownym połączeniu)
+FRR_CLOCK = function() return WALL end
 function rgbm(r, g, b, m) return { r = r, g = g, b = b, mult = m } end
 
 local DB = {}          -- baza „w chmurze” (przetrwa restart serwera)
 local DOWN = false     -- baza niedostępna
 local env
 
+local WM = { __index = function(t, k)
+  if k == 'tyreWear' then return math.min(1, rawget(t, 'tyreVirtualKM') / 30) end
+  if k == 'tyreFlatSpot' then return 0 end
+end }
 local function wheels(km)
   local w = {}
-  for i = 0, 3 do w[i] = { tyreVirtualKM = km or 0 } end
+  for i = 0, 3 do w[i] = setmetatable({ tyreVirtualKM = km or 0 }, WM) end
   return w
 end
+local NAMES = { [0] = 'S', [1] = 'M', [2] = 'H', [3] = 'W' }
+local IDX = { S = 0, M = 1, H = 2, W = 3 }
 
 local function setup(sessionType, serverCfg, setupValues, compound)
+  WALL = WALL + 1000
   env = {
     sim = { raceSessionType = sessionType, currentSessionIndex = sessionType, time = 0, isAdmin = false,
       timeToSessionStart = sessionType == 3 and 30000 or 0, currentSessionTime = sessionType == 3 and -30000 or 1000,
       windowWidth = 1920, windowHeight = 1080 },
-    car = { wheels = wheels(0), isInPit = true, isInPitlane = true, speedKmh = 0, compoundIndex = 0 },
-    compound = compound or 'S',
+    car = { wheels = wheels(0), isInPit = true, isInPitlane = true, speedKmh = 0, compoundIndex = IDX[compound or 'S'] },
+    compound = compound or 'S', keys = {}, tabs = {}, pitMenu = nil,
     setup = setupValues or { COMPOUND = 0, FUEL = 25, PRESSURE_LF = 26, CAMBER_LF = -17, FRONT_BIAS = 63 },
     chats = {}, teleports = 0, brakes = 0, drawn = {}, extras = {}, buttons = {}, lapCb = nil,
   }
@@ -36,7 +52,21 @@ local function setup(sessionType, serverCfg, setupValues, compound)
     getUserSteamID = function() return '7656' end,
     getServerName = function() return 'FR Server' end,
     getTrackID = function() return 'ks_silverstone' end,
-    getTyresName = function() return env.compound end,
+    getTyresName = function(_, idx)
+      if idx == nil or idx < 0 then return env.compound end
+      return NAMES[idx]
+    end,
+    getSetupTabs = function() return env.tabs end,
+    getPitstopSpinners = function() return env.pitMenu end,
+    stringifyCurrentSetup = function() return '[CAMBER_LF]\nVALUE=' .. tostring(env.setup.CAMBER_LF) end,
+    ControlButton = function(id)
+      return {
+        pressed = function() local v = env.keys[id]; env.keys[id] = nil; return v == true end,
+        setAlwaysActive = function(b) return b end,
+        boundTo = function() return nil end,
+        control = function() end,
+      }
+    end,
     getSetupSpinners = function()
       local list = {}
       for k, v in pairs(env.setup) do list[#list + 1] = { name = k, value = v } end
@@ -76,7 +106,12 @@ local function setup(sessionType, serverCfg, setupValues, compound)
     end,
   }
   ui = setmetatable({
-    Icons = {}, OnlineExtraFlags = { Tool = 2 }, WindowFlags = { None = 0 },
+    Icons = {}, OnlineExtraFlags = { Tool = 2 }, WindowFlags = { None = 0 }, Alignment = { Start = 0 },
+    KeyIndex = { SquareOpenBracket = 219, SquareCloseBracket = 221 },
+    transparentWindow = function(id, pos, size, noPad, inputs, content) env.windows = (env.windows or 0) + 1; content() end,
+    invisibleButton = function(label) return env.buttons[label] == true end,
+    checkbox = function(label) return env.buttons[label] == true end,
+    dwriteDrawTextClipped = function(t) env.drawn[#env.drawn + 1] = t end,
     measureDWriteText = function(t, s) return vec2(#t * s * 0.5, s) end,
     dwriteDrawText = function(t) env.drawn[#env.drawn + 1] = t end,
     registerOnlineExtra = function(_, title, _, uiCb) env.extras[#env.extras + 1] = { title = title, ui = uiCb } end,
@@ -99,6 +134,7 @@ end
 
 local function frame(ms)
   ms = ms or 100
+  WALL = WALL + ms / 1000
   env.sim.time = env.sim.time + ms
   env.sim.currentSessionTime = env.sim.currentSessionTime + ms
   if env.sim.timeToSessionStart > 0 then env.sim.timeToSessionStart = math.max(0, env.sim.timeToSessionStart - ms) end
@@ -184,6 +220,8 @@ frames(300)
 check('S3: start z alei', env.teleports == 1)
 check('S3: wpis na czacie', #env.chats == 1 and env.chats[1]:find('start z alei', 1, true) ~= nil)
 check('S3: opony z kwalifikacji po przeniesieniu', math.abs(env.car.wheels[0].tyreVirtualKM - 7) < 0.01)
+newTyres()
+check('S3: gra zeruje opony w alei – nadal z kwalifikacji', math.abs(env.car.wheels[0].tyreVirtualKM - 7) < 0.01)
 
 ---------------------------------------------------------------- S4: wyścig, zła mieszanka
 DB['weekend-1/7656'] = quali
@@ -201,7 +239,7 @@ frames(320)
 check('S5: bez kary', env.teleports == 0)
 check('S5: nowe opony', env.car.wheels[0].tyreVirtualKM == 0)
 
----------------------------------------------------------------- S6: limit kompletów
+---------------------------------------------------------------- S6: limit kompletów – sam zakłada najmniej zużyty
 for k in pairs(DB) do DB[k] = nil end
 setup(1, { TYRE_SETS = 2 })
 frames(70)
@@ -209,16 +247,16 @@ drive(5); toBox()
 newTyres()            -- 2. komplet (ostatni)
 drive(2); toBox()
 newTyres()            -- 3. komplet: ponad limit
-check('S6: komunikat o limicie', drawnHas('LIMIT KOMPLETÓW OPON'))
+check('S6: komunikat o limicie i założonym komplecie', drawnHas('Limit nowych S wyczerpany') and drawnHas('#2'))
+check('S6: założony najmniej zużyty (#2, 2 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 2) < 0.01)
 env.car.speedKmh = 10; local b0 = env.brakes; frames(5)
-check('S6: nie wyjedzie na nowym komplecie', env.brakes > b0)
+check('S6: może wyjechać (używany komplet)', env.brakes == b0)
 env.car.speedKmh = 0
 openWindow('FR Racing Rules')
 check('S6: okno pokazuje komplety', drawnHas('#1 S') and drawnHas('#2 S'))
 env.buttons = { ['Załóż##1'] = true }; openWindow('FR Racing Rules'); env.buttons = {}
 frames(5)
-check('S6: założony używany komplet (5 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 5) < 0.01)
-check('S6: limit już nie blokuje', not drawnHas('LIMIT KOMPLETÓW OPON'))
+check('S6: założony używany komplet z okna (5 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 5) < 0.01)
 frames(60)
 check('S6: dalej tylko 2 komplety', #L.jsonDecode(dbRec()).sets == 2)
 
@@ -226,10 +264,23 @@ check('S6: dalej tylko 2 komplety', #L.jsonDecode(dbRec()).sets == 2)
 for k in pairs(DB) do DB[k] = nil end
 setup(1, { TYRE_SETS_COMPOUNDS = 'S:1', TYRE_SETS_SCOPE = 'SESSION' })
 frames(70); drive(3); toBox(); newTyres()
-check('S7: limit miękkich osiągnięty w treningu', drawnHas('LIMIT KOMPLETÓW OPON S'))
+check('S7: limit miękkich osiągnięty w treningu', drawnHas('Limit nowych S wyczerpany'))
 setup(2, { TYRE_SETS_COMPOUNDS = 'S:1', TYRE_SETS_SCOPE = 'SESSION' }) -- restart na kwalifikacje
 frames(70)
-check('S7: w kwalifikacjach nowa pula (zakres sesji)', not drawnHas('LIMIT KOMPLETÓW OPON'))
+local r7 = L.jsonDecode(dbRec())
+check('S7: w kwalifikacjach nowa pula (zakres sesji)', not drawnHas('Limit nowych') and r7.sets[#r7.sets].ses == 'Q'
+  and math.abs(env.car.wheels[0].tyreVirtualKM) < 0.01)
+
+---------------------------------------------------------------- S13: limit bez używanych tej mieszanki = trzyma w boksie
+for k in pairs(DB) do DB[k] = nil end
+setup(1, { TYRE_SETS_COMPOUNDS = 'M:0' })
+frames(70); drive(3); toBox()
+env.compound = 'M'; env.car.compoundIndex = 1
+newTyres()
+check('S13: komunikat o limicie', drawnHas('LIMIT KOMPLETÓW OPON M'))
+env.car.speedKmh = 10; local b1 = env.brakes; frames(5)
+check('S13: nie wyjedzie', env.brakes > b1)
+env.car.speedKmh = 0
 
 ---------------------------------------------------------------- S8: baza niedostępna
 for k in pairs(DB) do DB[k] = nil end
@@ -292,6 +343,142 @@ check('S11: stan parc fermé z kwalifikacji bez zmian', math.abs(L.parcFermeSet(
 newTyres(); drive(2); toBox(); frames(60)
 after = L.jsonDecode(DB['weekend-1/7656'])
 check('S11: nowy komplet w wyścigu zapisany', #after.sets == 3 and after.sets[3].ses == 'R')
+
+---------------------------------------------------------------- S14: rozłączenie w kwalifikacjach
+for k in pairs(DB) do DB[k] = nil end
+setup(2, { TYRE_SETS = 2 })
+frames(70); drive(3); toBox(); newTyres(); drive(4); frames(60)
+local t14, w14 = env.sim.currentSessionTime, WALL
+setup(2, { TYRE_SETS = 2 }); WALL = w14                   -- wraca do tej samej sesji: gra daje nowe opony
+env.sim.currentSessionTime = t14
+env.car.isInPit, env.car.isInPitlane = true, true
+frames(20)
+check('S14: przywrócony komplet #2 (4 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 4) < 0.01)
+check('S14: komunikat', drawnHas('Przywrócono komplet #2'))
+newTyres()                                                 -- gra znowu daje nowe opony w boksie
+check('S14: po zerowaniu przez grę nadal #2 (4 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 4) < 0.01)
+frames(60)
+check('S14: nowy komplet nie policzony', #L.jsonDecode(dbRec()).sets == 2)
+setup(2, { TYRE_SETS = 2 })                                -- nowa sesja (inny start): bez przywracania
+frames(20)
+check('S14: nowa sesja bez przywracania', not drawnHas('Przywrócono'))
+
+---------------------------------------------------------------- S15: rozłączenie w wyścigu po pitstopie
+DB['weekend-1/7656'] = quali
+setup(3)
+env.car.isInPit, env.car.isInPitlane = false, false
+frames(320); drive(5); toBox(); newTyres(); drive(3); frames(60)
+local t15, w15 = env.sim.currentSessionTime, WALL
+setup(3); WALL = w15
+env.sim.timeToSessionStart, env.sim.currentSessionTime = 0, t15
+env.car.isInPit, env.car.isInPitlane = true, true
+frames(20)
+check('S15: przywrócony komplet z wyścigu (3 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 3) < 0.01)
+check('S15: bez kary po powrocie', env.teleports == 0 and #env.chats == 0)
+
+---------------------------------------------------------------- S16: deszcz
+DB['weekend-1/7656'] = quali                               -- kwalifikacje na S
+setup(3, nil, { COMPOUND = 3, FUEL = 25, PRESSURE_LF = 26, CAMBER_LF = -17, FRONT_BIAS = 63 }, 'W')
+env.sim.rainIntensity = 0.4
+env.car.isInPit, env.car.isInPitlane = false, false
+frames(20)
+check('S16: pada – bez ostrzeżenia o mieszance i setupie', not drawnHas('mieszankę S') and not drawnHas('SETUP INNY'))
+check('S16: pada – deszczowe bez opon z kwalifikacji', env.car.wheels[0].tyreVirtualKM < 0.01)
+frames(300)
+check('S16: pada – start z pola', env.teleports == 0)
+DB['weekend-1/7656'] = quali
+setup(3, nil, { COMPOUND = 3, FUEL = 25, PRESSURE_LF = 26, CAMBER_LF = -17, FRONT_BIAS = 63 }, 'W')
+env.car.isInPit, env.car.isInPitlane = false, false
+frames(320)
+check('S16: sucho na deszczowych = start z alei', env.teleports == 1)
+for k in pairs(DB) do DB[k] = nil end
+setup(2, { TYRE_SETS = 1 }, nil, 'W')
+frames(70); drive(2); toBox(); newTyres(); frames(5)
+check('S16: deszczowe poza limitem', not drawnHas('Limit nowych') and env.car.wheels[0].tyreVirtualKM < 0.01)
+
+---------------------------------------------------------------- S17: panel w boksie, klawisze, zwrot nieużytego kompletu
+for k in pairs(DB) do DB[k] = nil end
+setup(1, { TYRE_SETS = 2 })
+frames(70); drive(5); toBox(); frames(60)
+setup(2, { TYRE_SETS = 2 })                                -- kwalifikacje: gra daje nowy komplet #2
+frames(70)
+env.windows = 0; frame()
+check('S17: panel w boksie', env.windows == 1 and drawnHas('Twoje komplety opon') and drawnHas('powered by FR MODS'))
+check('S17: % zostało w panelu', drawnHas('83%'))
+env.buttons = { frrfit1 = true }; frame(); env.buttons = {}
+check('S17: kliknięcie w panelu zakłada #1 (5 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 5) < 0.01)
+frames(60)
+check('S17: nieużyty komplet z początku sesji oddany', #L.jsonDecode(dbRec()).sets == 1)
+env.keys['FR Racing Rules/Previous tyre set'] = true; frame()
+check('S17: klawisz [ = nowy komplet', env.car.wheels[0].tyreVirtualKM < 0.01)
+env.keys['FR Racing Rules/Previous tyre set'] = true; frame()
+env.keys['FR Racing Rules/Next tyre set'] = true; frame()
+env.keys['FR Racing Rules/Next tyre set'] = true; frame()
+frames(60)
+check('S17: przeskakiwanie klawiszami nie zużywa kompletów', #L.jsonDecode(dbRec()).sets == 1
+  and math.abs(env.car.wheels[0].tyreVirtualKM - 5) < 0.01)
+drive(1); env.lapCb(0, 90000, true); toBox()
+check('S17: gwiazdka „na wyścig”', drawnHas('★ na wyścig'))
+drive(1)
+env.windows = 0; frame()
+check('S17: na torze bez panelu', env.windows == 0)
+
+---------------------------------------------------------------- S18: wybór kompletu na pitstop w wyścigu
+DB['weekend-1/7656'] = (function()
+  local r = L.jsonDecode(quali)
+  r.sets[#r.sets + 1] = { id = 3, c = 'M', ci = 1, ses = 'P', km = { 2, 2, 2, 2 }, ret = { 2, 2, 2, 2 },
+    rw = { 0.07, 0.07, 0.07, 0.07 } }
+  return L.jsonEncode(r)
+end)()
+setup(3, { TYRE_SETS = 3 })
+env.car.isInPit, env.car.isInPitlane = false, false
+frames(320); drive(4)
+env.keys['FR Racing Rules/Next tyre set'] = true; frame()
+check('S18: pasek wyboru na pitstop', drawnHas('KOMPLET NA NASTĘPNY PITSTOP'))
+env.pitMenu = { { type = 'compound', value = 0, values = { 0 } } }
+local guard = 0
+while not drawnHas('Menu pitstopu') and guard < 5 do
+  env.keys['FR Racing Rules/Next tyre set'] = true; frame(); guard = guard + 1
+end
+check('S18: ostrzeżenie: w menu pitstopu inna mieszanka niż wybrany M #3', drawnHas('Menu pitstopu: S') and drawnHas('M #3'))
+env.pitMenu = { { type = 'compound', value = 1, values = { 1 } } }
+frame()
+check('S18: po zmianie menu pitstopu ostrzeżenie znika', not drawnHas('Menu pitstopu'))
+toBox(); env.compound = 'M'; env.car.compoundIndex = 1; newTyres()
+check('S18: na pitstopie założony wybrany M #3 (2 km)', math.abs(env.car.wheels[0].tyreVirtualKM - 2) < 0.01)
+
+---------------------------------------------------------------- S19: setup z kwalifikacji – zapamiętany, tabela, plik, schowek
+for k in pairs(DB) do DB[k] = nil end
+setup(2)
+frames(70); drive(2)
+env.tabs = { { name = 'TYRES', modified = true } }
+env.lapCb(0, 91000, true); frame()
+check('S19: przypomnienie o niezapisanym setupie', drawnHas('niezapisane zmiany'))
+toBox(); frames(60)
+local r19 = L.jsonDecode(dbRec())
+check('S19: setup zapamiętany w bazie', r19.best.ini and r19.best.ini:find('CAMBER_LF', 1, true) ~= nil)
+local q19 = dbRec()
+DB['weekend-1/7656'] = q19
+setup(3, nil, { COMPOUND = 0, FUEL = 25, PRESSURE_LF = 26, CAMBER_LF = -12, FRONT_BIAS = 63 })
+env.car.isInPit, env.car.isInPitlane = false, false
+frames(20)
+check('S19: na ekranie „masz teraz → ustaw”', drawnHas('CAMBER_LF:  -12  →  -17'))
+openWindow('FR Racing Rules')
+check('S19: tabela w oknie', drawnHas('Przywróć setup z kwalifikacji') and drawnHas('-12') and drawnHas('-17'))
+env.buttons = { ['Zapisz setup z kwalifikacji jako plik'] = true }; openWindow('FR Racing Rules'); env.buttons = {}
+openWindow('FR Racing Rules')
+check('S19: nieudany zapis pliku – podpowiedź', drawnHas('Nie udało się zapisać pliku'))
+env.buttons = { ['Kopiuj setup do schowka'] = true }; openWindow('FR Racing Rules'); env.buttons = {}
+openWindow('FR Racing Rules')
+check('S19: kopiowanie do schowka', drawnHas('Skopiowano setup'))
+
+---------------------------------------------------------------- S20: panel admina – stan setupu i start z alei
+frames(300)
+check('S20: start z alei', env.teleports == 1)
+frames(60)
+env.sim.isAdmin = true
+openWindow('FR Racing Rules – admin'); frame(); openWindow('FR Racing Rules – admin')
+check('S20: admin widzi start z alei', drawnHas('setup: start z alei') and drawnHas('Start z alei: Kierowca'))
 
 print(string.format('symulacja: pass=%d fail=%d', pass, fail))
 os.exit(fail == 0 and 0 or 1)

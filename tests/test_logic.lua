@@ -139,6 +139,92 @@ check('weekend automatyczny', L.eventId({ EVENT_ID = '' }, 'FR Server', 'ks_silv
 check('format czasu', L.formatLap(84123) == '1:24.123')
 check('brak czasu', L.formatLap(nil) == '-')
 
+-- 0.3.0: deszcz
+local cr = L.readConfig(function(k, v) if k == 'TYRE_SETS' then return 1 end return v end)
+check('deszczowe rozpoznane', L.isWet('W', cr) and L.isWet('Wet (WET)', cr) and L.isWet('Inter', cr))
+check('suche nie są deszczowe', not L.isWet('S', cr) and not L.isWet('M', cr))
+local rs = { { id = 1, c = 'S', ses = 'Q', km = { 1, 1, 1, 1 } }, { id = 2, c = 'W', ses = 'Q', km = { 1, 1, 1, 1 } } }
+check('deszczowe poza limitem (nowy S niedozwolony)', not L.newSetAllowed(rs, cr, 'Q', 'S'))
+check('deszczowe poza limitem (nowy W dozwolony)', L.newSetAllowed(rs, cr, 'Q', 'W'))
+check('deszczowe nie liczą się do limitu', L.setsLeft(rs, cr, 'Q', 'S') == 0 and #L.countedSets(rs, cr, 'Q') == 1)
+local crOff = L.readConfig(function(k, v) if k == 'TYRE_SETS' then return 1 end if k == 'WET_FREE' then return 0 end return v end)
+check('WET_FREE=0: deszczowe w limicie', not L.newSetAllowed({ rs[1] }, crOff, 'Q', 'W'))
+check('pada', L.raining(0.3, 0) and L.raining(0, 0.5))
+check('sucho', not L.raining(0, 0) and not L.raining(nil, nil))
+
+-- 0.3.0: ile zostało
+check('zostało: nowa 100%', L.leftPct(0) == 100)
+check('zostało: zużyta 0%', L.leftPct(1) == 0 and L.leftPct(1.4) == 0)
+check('zostało: 38%', L.leftPct(0.62) == 38)
+local ws = { id = 1, c = 'S', km = { 3, 3, 3, 3 }, w = { 0.5, 0.5, 0.5, 0.5 }, rw = { 0.6, 0.62, 0.66, 0.64 } }
+local wp = L.setWheelsPct(ws)
+check('zostało na kołach z powrotu do boksu', wp[1] == 40 and wp[2] == 38 and wp[3] == 34)
+check('zostało średnio', L.setLeftPct(ws) == 37)
+check('bez danych o zużyciu', L.setLeftPct({ km = { 1, 1, 1, 1 } }) == nil)
+check('kolory', L.pctLevel(80) == 'ok' and L.pctLevel(50) == 'warn' and L.pctLevel(10) == 'bad' and L.pctLevel(nil) == 'muted')
+local fw = L.flatWheels({ fs = { 0, 0.3, 0, 0.01 } })
+check('flatspot na PP', #fw == 1 and fw[1] == 2)
+check('bez danych o flatspotach', #L.flatWheels({}) == 0)
+local usedW = L.usedSetsFor({
+  { id = 1, c = 'S', km = { 1, 1, 1, 1 }, rw = { 0.7, 0.7, 0.7, 0.7 } },
+  { id = 2, c = 'S', km = { 5, 5, 5, 5 }, rw = { 0.2, 0.2, 0.2, 0.2 } },
+}, 'S')
+check('używane: od tego, któremu najwięcej zostało', usedW[1].id == 2)
+
+-- 0.3.0: wybór kompletu
+local cs2 = L.readConfig(function(k, v) if k == 'TYRE_SETS' then return 4 end return v end)
+local pool = {
+  { id = 1, c = 'S', ses = 'Q', km = { 4, 4, 4, 4 }, rw = { 0.6, 0.6, 0.6, 0.6 } },
+  { id = 2, c = 'S', ses = 'Q', km = { 2, 2, 2, 2 }, rw = { 0.3, 0.3, 0.3, 0.3 } },
+  { id = 3, c = 'M', ses = 'Q', km = { 1, 1, 1, 1 }, rw = { 0.1, 0.1, 0.1, 0.1 } },
+}
+local ch = L.choices(pool, cs2, 'Q', 'S')
+check('wybór: nowy + dwa używane S', #ch == 3 and ch[1].kind == 'new' and ch[2].id == 2 and ch[3].id == 1)
+local chAll = L.choices(pool, cs2, 'R', nil, 'S')
+check('wybór na pitstop: wszystkie mieszanki', #chAll == 4 and chAll[2].id == 3)
+pool[4] = { id = 4, c = 'S', ses = 'Q', km = { 0, 0, 0, 0 } }
+local ch2 = L.choices(pool, cs2, 'Q', 'S')
+check('wybór: po limicie bez nowego', ch2[1].kind == 'used')
+check('cykl w przód', L.cycle(ch, ch[1], 1).id == 2)
+check('cykl w tył z pierwszego = ostatni', L.cycle(ch, ch[1], -1).id == 1)
+check('cykl bez bieżącego = pierwszy', L.cycle(ch, nil, 1).kind == 'new')
+check('cykl pustej listy', L.cycle({}, nil, 1) == nil)
+check('domyślnie na pitstop: nowy', L.defaultPlan(pool, cfg, 'R', 'S').kind == 'new')
+local dp = L.defaultPlan(pool, cs2, 'R', 'S', 4)
+check('domyślnie po limicie: najmniej zużyty', dp.kind == 'used' and dp.id == 2)
+check('domyślnie: brak używanych', L.defaultPlan({}, L.readConfig(function(k, v)
+  if k == 'TYRE_SETS' then return 0 end if k == 'TYRE_SETS_COMPOUNDS' then return 'H:0' end return v end), 'R', 'H') == nil)
+
+-- 0.3.0: ta sama sesja po ponownym połączeniu
+local st = L.sessionStart(1000000, 600000)
+check('start sesji', st == 999400)
+check('ta sama sesja', L.sameSession({ ses = 'Q', st = 999420 }, 'Q', st))
+check('inna sesja (start 10 min później)', not L.sameSession({ ses = 'Q', st = 999400 + 600 }, 'Q', st))
+check('inny typ sesji', not L.sameSession({ ses = 'P', st = st }, 'Q', st))
+check('brak danych', not L.sameSession(nil, 'Q', st))
+
+-- 0.3.0: tabela setupu
+local spins = {
+  { name = 'CAMBER_LF', label = 'Camber LF', value = -12, displayMultiplier = 0.1, units = '°' },
+  { name = 'ARB_FRONT', label = 'Anti-roll bar front', value = 3, min = 0, items = { 'Soft', 'Medium', 'Hard', 'Very hard' } },
+  { name = 'FUEL', label = 'Fuel', value = 40, displayMultiplier = 1, units = 'L' },
+  { name = 'WING', label = '', value = 5 },
+}
+local rows = L.setupRows({ CAMBER_LF = -17, ARB_FRONT = 1, FUEL = 25, WING = 4 }, spins, cfg.FREE)
+check('tabela: trzy różnice bez paliwa', #rows == 3)
+check('tabela: pochylenie po kolei alfabetycznie', rows[1].name == 'ARB_FRONT' and rows[2].name == 'CAMBER_LF')
+check('tabela: wartości z listy', rows[1].now == 'Very hard' and rows[1].want == 'Medium')
+check('tabela: mnożnik i jednostka', rows[2].now == '-1.2 °' and rows[2].want == '-1.7 °')
+check('tabela: brak etykiety = nazwa', rows[3].label == 'WING' and rows[3].want == '4')
+check('format: zero', L.fmtSpin({ displayMultiplier = 0.1 }, 0) == '0')
+
+-- 0.3.0: admin
+check('admin: stany setupu', L.raceSetupState({ rs = { d = 0 } }) == 'ok' and L.raceSetupState({ rs = { d = 2 } }) == 'diff'
+  and L.raceSetupState({ rs = { d = 2, pit = true } }) == 'pit' and L.raceSetupState({}) == 'none')
+local pl = L.pitStartList({ { name = 'Zenek', rs = { pit = true } }, { name = 'Adam', rs = { pit = true } },
+  { name = 'Ola', rs = { d = 0 } } })
+check('admin: lista startu z alei', #pl == 2 and pl[1] == 'Adam')
+
 -- teksty w obu językach
 local function sameKeys(a, b)
   for k, v in pairs(a) do

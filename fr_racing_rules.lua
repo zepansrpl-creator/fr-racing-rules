@@ -6,7 +6,7 @@
 -- requires the author's written permission. See LICENSE: github.com/zepansrpl-creator/fr-racing-rules
 -- Konfiguracja: sekcja [FR_RACING_RULES] w CSP Extra Options serwera (patrz README.md).
 
-local VERSION = '0.2.0'
+local VERSION = '0.3.0'
 
 -------------------------------------------------------------------------------
 -- 1. Czysta logika (testowana poza grą)
@@ -26,6 +26,8 @@ L.DEFAULTS = {
   TYRE_SETS = 0,               -- limit wszystkich kompletów (0 = bez limitu)
   TYRE_SETS_COMPOUNDS = '',    -- limity na mieszanki, np. S:3,M:2,H:2 (puste = bez)
   TYRE_SETS_SCOPE = 'WEEKEND', -- WEEKEND (cały weekend) albo SESSION (każda sesja osobno)
+  WET_COMPOUNDS = 'W,WET*,RAIN*,INTER*', -- mieszanki deszczowe (nazwy z gry, * = początek nazwy)
+  WET_FREE = 1,                -- 1: deszczowe poza limitem, a gdy pada – poza parc fermé i blokadą mieszanki
   CHAT_PREFIX = 'FRR>',
 }
 
@@ -83,9 +85,26 @@ end
 function L.countedSets(sets, cfg, sesCode)
   local out = {}
   for _, s in ipairs(sets or {}) do
-    if cfg.TYRE_SETS_SCOPE ~= 'SESSION' or s.ses == sesCode then out[#out + 1] = s end
+    local inScope = cfg.TYRE_SETS_SCOPE ~= 'SESSION' or s.ses == sesCode
+    if inScope and not L.wetFree(s.c, cfg) then out[#out + 1] = s end
   end
   return out
+end
+
+-- Mieszanka deszczowa (według WET_COMPOUNDS).
+function L.isWet(compound, cfg)
+  if not compound then return false end
+  return L.isFree(compound, cfg.WET or L.split(cfg.WET_COMPOUNDS or '', ','))
+end
+
+-- Deszczowa i zwolniona z limitu.
+function L.wetFree(compound, cfg)
+  return cfg.WET_FREE == 1 and L.isWet(compound, cfg)
+end
+
+-- Czy pada (intensywność deszczu albo mokry tor).
+function L.raining(intensity, wetness)
+  return (intensity or 0) > 0.02 or (wetness or 0) > 0.1
 end
 
 -- Ile nowych kompletów zostało: łącznie (nil = bez limitu) i dla mieszanki (nil = bez limitu).
@@ -106,6 +125,7 @@ end
 
 -- Czy wolno założyć nowy komplet tej mieszanki.
 function L.newSetAllowed(sets, cfg, sesCode, compound)
+  if L.wetFree(compound, cfg) then return true end
   local total, per = L.setsLeft(sets, cfg, sesCode, compound)
   if total and total <= 0 then return false end
   if per and per <= 0 then return false end
@@ -146,9 +166,11 @@ function L.usedSetsFor(sets, compound, excludeId)
     if tostring(s.c):upper() == tostring(compound):upper() and s.id ~= excludeId then out[#out + 1] = s end
   end
   table.sort(out, function(a, b)
-    local ka, kb = 0, 0
-    for i = 1, 4 do ka = ka + ((a.ret or a.km)[i] or 0); kb = kb + ((b.ret or b.km)[i] or 0) end
-    return ka < kb
+    local pa, pb = L.setLeftPct(a), L.setLeftPct(b)
+    if pa and pb and pa ~= pb then return pa > pb end
+    local ka, kb = L.avgKm(a.ret or a.km), L.avgKm(b.ret or b.km)
+    if ka ~= kb then return ka < kb end
+    return (a.id or 0) < (b.id or 0)
   end)
   return out
 end
@@ -156,6 +178,150 @@ end
 function L.avgKm(km)
   if not km then return 0 end
   return ((km[1] or 0) + (km[2] or 0) + (km[3] or 0) + (km[4] or 0)) / 4
+end
+
+-- Ile procent opony zostało (zużycie z gry 0 = nowa, 1 = zużyta).
+function L.leftPct(wear)
+  if type(wear) ~= 'number' then return nil end
+  return math.floor((1 - math.max(0, math.min(1, wear))) * 100 + 0.5)
+end
+
+-- Procent zostało dla każdego koła kompletu (z powrotu do boksu, inaczej ostatni odczyt); nil bez danych.
+function L.setWheelsPct(set)
+  local w = set and (set.rw or set.w)
+  if not w then return nil end
+  local out = {}
+  for i = 1, 4 do out[i] = L.leftPct(w[i]) or 100 end
+  return out
+end
+
+-- Średnio zostało (%), nil bez danych.
+function L.setLeftPct(set)
+  local p = L.setWheelsPct(set)
+  if not p then return nil end
+  return math.floor((p[1] + p[2] + p[3] + p[4]) / 4 + 0.5)
+end
+
+-- Kolor wartości „zostało”: ok / warn / bad.
+function L.pctLevel(p)
+  if not p then return 'muted' end
+  if p >= 65 then return 'ok' elseif p >= 40 then return 'warn' end
+  return 'bad'
+end
+
+-- Koła z flatspotem (indeksy 1..4), próg 0.05.
+function L.flatWheels(set)
+  local out = {}
+  local fs = set and set.fs
+  if not fs then return out end
+  for i = 1, 4 do if (fs[i] or 0) > 0.05 then out[#out + 1] = i end end
+  return out
+end
+
+-- Opcje wyboru kompletu: nowy (gdy wolno) i używane. Gdy compound podany – tylko tej mieszanki.
+-- Kolejność: nowy, potem używane od najmniej zużytego.
+function L.choices(sets, cfg, sesCode, compound, newCompound)
+  local out = {}
+  local nc = newCompound or compound
+  if nc and L.newSetAllowed(sets, cfg, sesCode, nc) then out[#out + 1] = { kind = 'new', c = nc } end
+  local used = {}
+  for _, s in ipairs(sets or {}) do
+    if not compound or tostring(s.c):upper() == tostring(compound):upper() then used[#used + 1] = s end
+  end
+  if compound then used = L.usedSetsFor(used, compound) else
+    table.sort(used, function(a, b)
+      local pa, pb = L.setLeftPct(a) or -1, L.setLeftPct(b) or -1
+      if pa ~= pb then return pa > pb end
+      return (a.id or 0) < (b.id or 0)
+    end)
+  end
+  for _, s in ipairs(used) do out[#out + 1] = { kind = 'used', id = s.id, c = s.c } end
+  return out
+end
+
+function L.sameChoice(a, b)
+  if not a or not b then return false end
+  if a.kind ~= b.kind then return false end
+  if a.kind == 'used' then return a.id == b.id end
+  return true
+end
+
+-- Następna / poprzednia opcja (dir = 1 / -1); bez bieżącej – pierwsza.
+function L.cycle(list, current, dir)
+  if #list == 0 then return nil end
+  local idx = nil
+  for i, c in ipairs(list) do if L.sameChoice(c, current) then idx = i end end
+  if not idx then return list[1] end
+  return list[((idx - 1 + dir) % #list) + 1]
+end
+
+-- Domyślny wybór na pitstop: nowy, gdy wolno, inaczej najmniej zużyty używany tej mieszanki.
+function L.defaultPlan(sets, cfg, sesCode, compound, excludeId)
+  if L.newSetAllowed(sets, cfg, sesCode, compound) then return { kind = 'new', c = compound } end
+  local used = L.usedSetsFor(sets, compound, excludeId)
+  if used[1] then return { kind = 'used', id = used[1].id, c = used[1].c } end
+  return nil
+end
+
+-- Komplet, który nie wyjechał na tor (0 km, nie z najlepszego okrążenia) – oddawany do puli przy zmianie.
+function L.isFresh(set, best)
+  if not set then return false end
+  if best and best.set == set.id then return false end
+  return L.avgKm(set.km) < 0.05 and L.avgKm(set.ret or set.km) < 0.05
+end
+
+-- Ta sama sesja po ponownym połączeniu: ta sama sesja i ten sam moment jej startu (±120 s).
+function L.sessionStart(nowEpoch, sesTimeMs) return math.floor(nowEpoch - (sesTimeMs or 0) / 1000) end
+function L.sameSession(on, sesCode, startEpoch)
+  if not on or on.ses ~= sesCode or not on.st or not startEpoch then return false end
+  return math.abs(on.st - startEpoch) <= 120
+end
+
+-- Wartość pozycji setupu tak, jak w menu gry.
+function L.fmtSpin(sp, v)
+  if v == nil then return '-' end
+  if sp and sp.items and #sp.items > 0 then
+    local it = sp.items[v - (sp.min or 0) + 1]
+    if it then return tostring(it) end
+  end
+  local n = v * ((sp and sp.displayMultiplier) or 1)
+  local txt = string.format('%.2f', n):gsub('0+$', ''):gsub('%.$', '')
+  if txt == '-0' then txt = '0' end
+  local u = sp and sp.units
+  if u and u ~= '' then txt = txt .. ' ' .. u end
+  return txt
+end
+
+-- Wiersze tabeli „masz teraz → ustaw” dla zablokowanych pozycji różnych od kwalifikacji.
+function L.setupRows(ref, spinners, patterns)
+  local byName, cur = {}, {}
+  for _, sp in ipairs(spinners or {}) do byName[sp.name] = sp; cur[sp.name] = sp.value end
+  local rows = {}
+  for _, name in ipairs(L.setupDiff(ref, cur, patterns)) do
+    local sp = byName[name]
+    rows[#rows + 1] = { name = name, label = (sp and sp.label and sp.label ~= '') and sp.label or name,
+      now = L.fmtSpin(sp, cur[name]), want = L.fmtSpin(sp, ref[name]) }
+  end
+  return rows
+end
+
+-- Stan setupu kierowcy w wyścigu (dla admina): ok / diff / pit / none.
+function L.raceSetupState(r)
+  local rs = r and r.rs
+  if not rs then return 'none' end
+  if rs.pit then return 'pit' end
+  if (rs.d or 0) > 0 then return 'diff' end
+  return 'ok'
+end
+
+-- Lista startujących z alei (do skopiowania).
+function L.pitStartList(list)
+  local out = {}
+  for _, r in ipairs(list or {}) do
+    if L.raceSetupState(r) == 'pit' then out[#out + 1] = tostring(r.name or '?') end
+  end
+  table.sort(out)
+  return out
 end
 
 -- Minimalny JSON (bez zależności od CSP – testowalny).
@@ -299,6 +465,7 @@ function L.readConfig(getter)
   cfg.TYRE_SETS = math.max(0, math.floor(cfg.TYRE_SETS))
   cfg.STORE_URL = L.trim(cfg.STORE_URL):gsub('/+$', '')
   cfg.FREE = L.split(cfg.SETUP_FREE, ',')
+  cfg.WET = L.split(cfg.WET_COMPOUNDS, ',')
   return cfg
 end
 
@@ -344,6 +511,52 @@ L.TEXT = {
     refresh = 'Odśwież',
     drvRow = '%s – %s, opony %s %.1f km, kompletów: %d',
     lang = 'Język: %s',
+    -- 0.3.0
+    panelTitle = 'Twoje komplety opon',
+    tileNew = 'NOWYCH',
+    setN = 'Komplet #%d',
+    leftWord = 'zostało',
+    fittedMark = '✓ założony',
+    otherCompound = 'inna mieszanka',
+    flatspot = '● flatspot %s – po ponownym założeniu zniknie',
+    panelHint = 'Kliknij „Załóż” albo użyj klawiszy %s i %s. Pasek = ile zostało opony na kole (LP, PP – przód, LT, PT – tył).',
+    wheelNames = { 'LP', 'PP', 'LT', 'PT' },
+    newOpt = 'NOWY %s',
+    usedOpt = '%s #%d',
+    forRace = '★ na wyścig',
+    forRaceTxt = '(na wyścig)',
+    pitChip = 'Na pitstop: %s',
+    pitStrip = 'KOMPLET NA NASTĘPNY PITSTOP',
+    pitStripHint = 'Zmień klawiszami %s i %s (przed zjazdem do boksu)',
+    pitMenuBad = 'Menu pitstopu: %s · wybrany komplet: %s – zmień mieszankę w menu pitstopu',
+    autoFitted = 'Limit nowych %s wyczerpany – założono najmniej zużyty komplet #%d (zostało %s). Zmień: %s / %s',
+    restored = 'Przywrócono komplet #%d po ponownym połączeniu',
+    wetOk = 'Deszcz: opony %s bez parc fermé i bez kary za mieszankę',
+    bestLap = 'Najlepsze okrążenie %s – ten setup i komplet #%d idą do wyścigu',
+    bestUnsaved = 'Masz niezapisane zmiany w setupie. FR Racing Rules je zapamiętał – zapisz też setup w grze.',
+    saveSetup = 'Zapisz setup z kwalifikacji jako plik',
+    saveOk = 'Zapisano %s – wczytaj go w menu setupu',
+    saveFail = 'Nie udało się zapisać pliku – ustaw wartości z tabeli albo skopiuj setup do schowka',
+    copySetup = 'Kopiuj setup do schowka',
+    copied = 'Skopiowano setup – wklej go do pliku .ini w folderze setupów',
+    colItem = 'Pozycja', colNow = 'Masz teraz', colWant = 'Ustaw',
+    moreRows = '… i %d więcej (okno „FR Racing Rules”)',
+    restoreTitle = 'Przywróć setup z kwalifikacji',
+    look = 'Wygląd',
+    plain = 'Zwykłe kolory (potrójne monitory, VR)',
+    showPanel = 'Panel kompletów w boksie',
+    posX = 'Poziomo', posY = 'Pionowo', scale = 'Wielkość',
+    resetLook = 'Domyślne',
+    keysInfo = 'Klawisze %s i %s – zmienisz je w ustawieniach sterowania CSP (FR Racing Rules).',
+    admSetup = { ok = 'zgodny', diff = 'inny', pit = 'start z alei', none = '-' },
+    admRow = '%s · %s · opony %s %s · kompletów: %d · setup: %s',
+    admPit = 'Start z alei: %s',
+    admCopy = 'Kopiuj listę do schowka',
+    admCopied = 'Skopiowano listę',
+    noneWord = 'nikt',
+    noIni = 'Brak zapisanego setupu z kwalifikacji',
+    newSetBtn = 'Nowy komplet %s',
+    pctFmt = '%d%%',
   },
   EN = {
     setupBad = 'SETUP DIFFERENT FROM QUALIFYING',
@@ -386,6 +599,52 @@ L.TEXT = {
     refresh = 'Refresh',
     drvRow = '%s – %s, tyres %s %.1f km, sets: %d',
     lang = 'Language: %s',
+    -- 0.3.0
+    panelTitle = 'Your tyre sets',
+    tileNew = 'NEW',
+    setN = 'Set #%d',
+    leftWord = 'left',
+    fittedMark = '✓ fitted',
+    otherCompound = 'other compound',
+    flatspot = '● flat spot %s – gone after refitting',
+    panelHint = 'Click “Fit” or use the %s and %s keys. Bar = tyre left on each wheel (FL, FR – front, RL, RR – rear).',
+    wheelNames = { 'FL', 'FR', 'RL', 'RR' },
+    newOpt = 'NEW %s',
+    usedOpt = '%s #%d',
+    forRace = '★ for the race',
+    forRaceTxt = '(for the race)',
+    pitChip = 'Next pitstop: %s',
+    pitStrip = 'SET FOR THE NEXT PITSTOP',
+    pitStripHint = 'Change with %s and %s (before entering the pits)',
+    pitMenuBad = 'Pit menu: %s · chosen set: %s – change the compound in the pit menu',
+    autoFitted = 'No new %s sets left – fitted the least worn set #%d (%s left). Change: %s / %s',
+    restored = 'Set #%d restored after reconnecting',
+    wetOk = 'Rain: %s tyres without parc fermé and no compound penalty',
+    bestLap = 'Best lap %s – this setup and set #%d go to the race',
+    bestUnsaved = 'You have unsaved setup changes. FR Racing Rules kept them – save the setup in the game too.',
+    saveSetup = 'Save the qualifying setup as a file',
+    saveOk = 'Saved %s – load it in the setup menu',
+    saveFail = 'Could not save the file – set the values from the table or copy the setup to the clipboard',
+    copySetup = 'Copy the setup to the clipboard',
+    copied = 'Setup copied – paste it into an .ini file in the setups folder',
+    colItem = 'Item', colNow = 'You have', colWant = 'Set to',
+    moreRows = '… and %d more (“FR Racing Rules” window)',
+    restoreTitle = 'Restore the qualifying setup',
+    look = 'Look',
+    plain = 'Plain colours (triple screens, VR)',
+    showPanel = 'Tyre set panel in the pit box',
+    posX = 'Horizontal', posY = 'Vertical', scale = 'Size',
+    resetLook = 'Defaults',
+    keysInfo = 'Keys %s and %s – change them in CSP control settings (FR Racing Rules).',
+    admSetup = { ok = 'same', diff = 'different', pit = 'pit lane start', none = '-' },
+    admRow = '%s · %s · tyres %s %s · sets: %d · setup: %s',
+    admPit = 'Pit lane start: %s',
+    admCopy = 'Copy the list to the clipboard',
+    admCopied = 'List copied',
+    noneWord = 'nobody',
+    noIni = 'No saved qualifying setup',
+    newSetBtn = 'New %s set',
+    pctFmt = '%d%%',
   },
 }
 
@@ -435,24 +694,90 @@ local function log(msg) ac.log('[FRR] ' .. msg) end
 local function chat(msg) pcall(ac.sendChatMessage, msg) end
 local function isAdmin() return sim.isAdmin or adminByChat end
 local function gameS() return sim.time / 1000 end
+local function epochNow() return (FRR_CLOCK and FRR_CLOCK()) or os.time() end
+
+-- Kolory jak w Pit Wall Crew ---------------------------------------------------------
+local function hex(h, a)
+  return rgbm(tonumber(h:sub(2, 3), 16) / 255, tonumber(h:sub(4, 5), 16) / 255, tonumber(h:sub(6, 7), 16) / 255, a or 1)
+end
+local P = {
+  bg = hex('#0c1411', 0.94), card = hex('#13201b'), line = hex('#22362d'), text = hex('#efe9da'),
+  muted = hex('#9fb0a6'), dim = hex('#6d8076'), ok = hex('#5fd38d'), warn = hex('#f0b43c'), bad = hex('#ff6b5b'),
+  gold = hex('#d9a227'), onGold = hex('#1a1405'), big = hex('#f6d27a'), bar = hex('#20342b'), rowme = hex('#1b2c24'),
+  advice = hex('#d9a227', 0.08), adviceLine = hex('#d9a227', 0.3), blue = hex('#5aa9e6'), yellow = hex('#f0c43c'),
+}
+
+-- Wygląd (zapamiętywany na komputerze kierowcy) ----------------------------------------
+local LOOK_DEFAULT = { plain = (sim.isTripleMode or sim.isVRMode) and true or false, x = 0.5, y = 0.16, scale = 1.0,
+  panel = true }
+local look
+do
+  local ok, st = pcall(ac.storage, LOOK_DEFAULT, 'frr_look_')
+  if ok and st then look = st else
+    look = {}
+    for k, v in pairs(LOOK_DEFAULT) do look[k] = v end
+  end
+end
+local function bgA(col)
+  if not look.plain then return col end
+  return rgbm(col.r, col.g, col.b, 1)
+end
+local function screen()
+  local scale = 1
+  pcall(function() scale = ac.getUI().uiScale or 1 end)
+  return sim.windowWidth / scale, sim.windowHeight / scale
+end
+
+-- Klawisze wyboru kompletu (do zmiany w ustawieniach sterowania CSP) --------------------
+local keys = {}
+do
+  local function btn(id, key)
+    local ok, b = pcall(ac.ControlButton, id, { keyboard = { key = key } })
+    if not ok or not b then return nil end
+    pcall(b.setAlwaysActive, b, true)
+    return b
+  end
+  keys.prev = btn('FR Racing Rules/Previous tyre set', ui.KeyIndex.SquareOpenBracket)
+  keys.next = btn('FR Racing Rules/Next tyre set', ui.KeyIndex.SquareCloseBracket)
+end
+local function keyLabel(b, fallback)
+  if b then
+    local ok, s = pcall(b.boundTo, b)
+    if ok and s and s ~= '' then return s end
+  end
+  return fallback
+end
+local function keyPressed(b, fallback)
+  if b then
+    local ok, v = pcall(b.pressed, b)
+    return ok and v == true
+  end
+  local ok, v = pcall(ui.keyPressed, fallback)
+  return ok and v == true
+end
 
 -- Komunikaty na ekranie
-local note = { text = nil, untilS = 0, col = rgbm(1, 1, 1, 1) }
+local note = { text = nil, untilS = 0, col = P.text }
 local function notify(text, seconds, col)
-  note.text, note.untilS, note.col = text, gameS() + (seconds or 5), col or rgbm(1, 1, 1, 1)
+  note.text, note.untilS, note.col = text, gameS() + (seconds or 5), col or P.text
   log(text)
 end
 
--- Stan
-local rec = nil              -- dane kierowcy z bazy: {name, car, sets={...}, best={set, ms, setup, ses}}
+-- Stan -----------------------------------------------------------------------------------
+local rec = nil              -- dane kierowcy z bazy: {name, car, sets={...}, best={...}, on={...}, rs={...}}
 local store = { state = 'none', loadedFor = nil, dirty = false, lastPut = -100, lastTry = -100 }
 local sesType, sesCode, sesIndex = 0, '?', -1
 local cur = nil              -- aktualny komplet (tabela z rec.sets)
 local prevKm = nil
 local ignoreResetUntil = 0   -- po naszym ustawieniu opon ignorujemy „wymianę”
-local pendingNew = nil       -- nowy komplet ponad limit: kierowca musi wybrać używany
-local race = { applied = false, pitStart = false, setupDiff = {}, startHandled = false }
+local pendingNew = nil       -- nowy komplet ponad limit bez używanych: trzymamy w boksie
+local plan = nil             -- wybór na następną wymianę opon {kind='new'|'used', id, c}
+local planShownUntil = 0
+local wasInPitlane = true
+local lastSavedAvg = -1
+local race = { applied = false, pitStart = false, setupDiff = {}, startHandled = false, info = false }
 local adminList = { at = -100, items = {}, state = 'none', lastDraw = -100 }
+local msg = { text = nil, ok = true }  -- wynik zapisu setupu / kopiowania
 
 local function mySteam()
   local ok, id = pcall(ac.getUserSteamID)
@@ -468,15 +793,19 @@ local function eventId()
   return L.eventId(cfg, server, track, os.date('!%Y-%m-%d'))
 end
 
-local function kmNow()
+local function wheelVals(field)
   local w = myCar.wheels
-  return { w[0].tyreVirtualKM or 0, w[1].tyreVirtualKM or 0, w[2].tyreVirtualKM or 0, w[3].tyreVirtualKM or 0 }
+  return { w[0][field] or 0, w[1][field] or 0, w[2][field] or 0, w[3][field] or 0 }
 end
+local function kmNow() return wheelVals('tyreVirtualKM') end
 
-local function compoundNow()
-  local ok, name = pcall(ac.getTyresName, 0, -1)
-  return ok and name or tostring(myCar.compoundIndex)
+local function tyreName(idx)
+  local ok, name = pcall(ac.getTyresName, 0, idx)
+  if ok and name and name ~= '' then return tostring(name) end
+  return nil
 end
+local function compoundNow() return tyreName(-1) or tostring(myCar.compoundIndex) end
+local function sameC(a, b) return tostring(a):upper() == tostring(b):upper() end
 
 local function setupNow()
   local ok, list = pcall(ac.getSetupSpinners)
@@ -485,12 +814,20 @@ local function setupNow()
   for _, s in ipairs(list) do out[s.name] = s.value end
   return out
 end
+local function spinnersNow()
+  local ok, list = pcall(ac.getSetupSpinners)
+  return ok and list or {}
+end
 
 local function applyKm(km)
   ignoreResetUntil = gameS() + 2
   for i = 0, 3 do pcall(physics.setTyresVirtualKM, 0, i, km[i + 1] or 0) end
   prevKm = { km[1], km[2], km[3], km[4] }
 end
+
+local function stoppedInBox() return myCar.isInPit and myCar.speedKmh < 1 end
+local function startEpoch() return L.sessionStart(epochNow(), sim.currentSessionTime) end
+local function wetNow() return L.raining(sim.rainIntensity, sim.rainWetness) end
 
 -- Baza danych -------------------------------------------------------------------
 
@@ -508,12 +845,13 @@ local function saveRecord()
   store.dirty = false
   rec.name = ac.getDriverName(0)
   rec.car = ac.getCarID(0)
+  if cur then lastSavedAvg = L.avgKm(cur.km) end
   local body = L.jsonEncode(rec)
   web.request('PUT', storeBase() .. '/' .. mySteam(), headers(), body, function(err, res)
     if err or not res or (res.status or 0) >= 300 then
       store.dirty = true
       store.state = (res and res.status == 403) and 'badkey' or 'fail'
-      log('zapis nieudany: ' .. tostring(err or (res and res.status)))
+      log('save failed: ' .. tostring(err or (res and res.status)))
     else
       store.state = 'ok'
     end
@@ -566,73 +904,296 @@ local function nextSetId()
   return m + 1
 end
 
+local function findSet(id)
+  for _, s in ipairs(rec and rec.sets or {}) do if s.id == id then return s end end
+  return nil
+end
+
 local function setsLeftText(compound)
   local total, per = L.setsLeft(rec.sets, cfg, sesCode, compound)
+  if L.wetFree(compound, cfg) then total, per = nil, nil end
   return L.leftText(lang, total, per)
 end
 
--- Kierowca dostał nowe opony (start sesji albo wymiana w boksie).
-local function onNewTyres(km)
+local function pctText(set)
+  local p = L.setLeftPct(set)
+  if p then return T('pctFmt', p) end
+  return string.format('%.1f km', L.avgKm(set.ret or set.km))
+end
+
+local function choiceText(ch)
+  if not ch then return '-' end
+  if ch.kind == 'new' then return T('newOpt', tostring(ch.c)) end
+  local s = findSet(ch.id)
+  if not s then return '-' end
+  return T('usedOpt', tostring(s.c), s.id) .. ' · ' .. pctText(s)
+end
+
+-- Komplet aktualny zapisany do bazy (do przywrócenia po ponownym połączeniu).
+local function markOn()
   if not rec then return end
-  local c = compoundNow()
-  if L.newSetAllowed(rec.sets, cfg, sesCode, c) then
-    cur = { id = nextSetId(), c = c, km = km, ret = km, ses = sesCode }
-    rec.sets[#rec.sets + 1] = cur
-    pendingNew = nil
-    notify(T('newSet', c, setsLeftText(c)), 6, rgbm(0.6, 1, 0.6, 1))
-    markDirty()
-  else
-    -- ponad limit: na tych oponach nie wyjedzie, musi wybrać używany komplet
-    pendingNew = { c = c }
-    cur = nil
-    notify(T('limitReached', c), 10, rgbm(1, 0.6, 0.2, 1))
+  rec.on = { id = cur and cur.id or nil, ses = sesCode, st = startEpoch() }
+  markDirty()
+end
+
+-- Komplet, który nie wyjechał na tor, wraca do puli.
+local function refundIfFresh(old)
+  if not old or old == cur or not L.isFresh(old, rec.best) then return end
+  for i, s in ipairs(rec.sets) do
+    if s == old then table.remove(rec.sets, i) break end
   end
 end
 
-local function fitUsedSet(set)
+local function newSet(c, km, quiet)
+  cur = { id = nextSetId(), c = c, ci = myCar.compoundIndex, km = km, ret = km, ses = sesCode }
+  rec.sets[#rec.sets + 1] = cur
+  pendingNew = nil
+  if not quiet then notify(T('newSet', c, setsLeftText(c)), 6, P.ok) end
+  markOn()
+end
+
+local function fitUsedSet(set, quiet)
+  local old = cur
   cur = set
   pendingNew = nil
   applyKm(set.ret or set.km)
-  notify(T('chosen', set.c, L.avgKm(set.ret or set.km)), 6, rgbm(0.6, 1, 0.6, 1))
-  markDirty()
+  set.km = { (set.ret or set.km)[1], (set.ret or set.km)[2], (set.ret or set.km)[3], (set.ret or set.km)[4] }
+  refundIfFresh(old)
+  if not quiet then notify(T('chosen', set.c, L.avgKm(set.ret or set.km)), 6, P.ok) end
+  -- do wyjazdu z alei: gdy gra znowu da nowe opony, zakładamy ten sam komplet
+  plan = { kind = 'used', id = set.id, c = set.c }
+  markOn()
+end
+
+-- Gra założyła opony (start sesji albo wymiana w boksie): wybór kierowcy, nowy albo najmniej zużyty.
+local function onTyreChange(km)
+  if not rec then return end
+  local c = compoundNow()
+  local old = cur
+  local p = plan
+  plan = nil
+  if p and p.kind == 'used' then
+    local s = findSet(p.id)
+    if s and sameC(s.c, c) then fitUsedSet(s, s == old) return end
+  end
+  if L.newSetAllowed(rec.sets, cfg, sesCode, c) then
+    newSet(c, km)
+    refundIfFresh(old)
+    return
+  end
+  local used = L.usedSetsFor(rec.sets, c, nil)
+  if old and L.isFresh(old, rec.best) then
+    for i = #used, 1, -1 do if used[i] == old then table.remove(used, i) end end
+  end
+  if used[1] then
+    fitUsedSet(used[1], true)
+    notify(T('autoFitted', c, used[1].id, pctText(used[1]), keyLabel(keys.prev, '['), keyLabel(keys.next, ']')),
+      10, P.warn)
+    return
+  end
+  -- ponad limit i bez używanych tej mieszanki: na tych oponach nie wyjedzie
+  refundIfFresh(old)
+  pendingNew = { c = c }
+  cur = nil
+  notify(T('limitReached', c), 10, P.warn)
+end
+
+-- Wybór w boksie (kliknięcie albo klawisz): zakładamy od razu.
+local function applyChoice(ch)
+  if not ch or not rec then return end
+  if ch.kind == 'new' then
+    if cur and L.isFresh(cur, rec.best) and sameC(cur.c, compoundNow()) then return end
+    if not L.newSetAllowed(rec.sets, cfg, sesCode, compoundNow()) then return end
+    local old = cur
+    local zero = { 0, 0, 0, 0 }
+    applyKm(zero)
+    newSet(compoundNow(), zero)
+    refundIfFresh(old)
+    plan = { kind = 'new', c = cur.c }
+    return
+  end
+  local s = findSet(ch.id)
+  if not s or s == cur then return end
+  fitUsedSet(s)
+end
+
+-- Opcje w boksie: nowy (gdy wolno) i używane tej mieszanki; świeży założony liczy się jako „nowy”.
+local function boxChoices()
+  local list = L.choices(rec.sets, cfg, sesCode, compoundNow())
+  local fresh = cur and L.isFresh(cur, rec.best) and cur or nil
+  local out = {}
+  for _, ch in ipairs(list) do
+    if not (fresh and ch.kind == 'used' and ch.id == fresh.id) then out[#out + 1] = ch end
+  end
+  if fresh and (not out[1] or out[1].kind ~= 'new') then table.insert(out, 1, { kind = 'new', c = fresh.c }) end
+  return out, fresh and { kind = 'new' } or (cur and { kind = 'used', id = cur.id }) or nil
+end
+
+-- Opcje na pitstop: nowy (mieszanka z menu pitstopu) i używane wszystkich mieszanek poza założonym.
+local function pitMenuIndex()
+  local ok, list = pcall(ac.getPitstopSpinners)
+  if not ok or type(list) ~= 'table' then return nil end
+  for _, e in ipairs(list) do
+    if e.type == 'compound' then
+      local v = e.value
+      local pre = sim.currentQuickPitPreset
+      if type(e.values) == 'table' and pre and e.values[pre + 1] ~= nil then v = e.values[pre + 1] end
+      return v
+    end
+  end
+  return nil
+end
+
+local function pitChoices()
+  local idx = pitMenuIndex()
+  local nc = (idx and tyreName(idx)) or compoundNow()
+  local out = {}
+  for _, ch in ipairs(L.choices(rec.sets, cfg, sesCode, nil, nc)) do
+    if not (cur and ch.kind == 'used' and ch.id == cur.id) then out[#out + 1] = ch end
+  end
+  return out
+end
+
+local function effectivePlan()
+  if plan then return plan end
+  if not rec then return nil end
+  local idx = pitMenuIndex()
+  local c = (idx and tyreName(idx)) or compoundNow()
+  return L.defaultPlan(rec.sets, cfg, sesCode, c, cur and cur.id)
+end
+
+-- Czy mieszanka w menu pitstopu pasuje do wybranego używanego kompletu (nil = nie wiadomo / bez znaczenia).
+local function pitMenuMismatch()
+  local p = effectivePlan()
+  if not p or p.kind ~= 'used' then return nil end
+  local s = findSet(p.id)
+  local idx = pitMenuIndex()
+  if not s or idx == nil then return nil end
+  local menuName = tyreName(idx)
+  if s.ci ~= nil then
+    if s.ci == idx then return nil end
+  elseif not menuName or sameC(menuName, s.c) then
+    return nil
+  end
+  return { menu = menuName or tostring(idx), set = s }
+end
+
+local function handleKeys()
+  if not rec then return end
+  local dir = 0
+  if keyPressed(keys.next, ui.KeyIndex.SquareCloseBracket) then dir = 1
+  elseif keyPressed(keys.prev, ui.KeyIndex.SquareOpenBracket) then dir = -1 end
+  if dir == 0 then return end
+  if stoppedInBox() then
+    local list, curCh = boxChoices()
+    applyChoice(L.cycle(list, curCh, dir))
+  else
+    plan = L.cycle(pitChoices(), effectivePlan(), dir)
+  end
+  planShownUntil = gameS() + 6
 end
 
 local function trackTyres()
   if not rec then return end
   local km = kmNow()
-  if gameS() > ignoreResetUntil and L.tyresReset(prevKm, km) and (myCar.isInPit or myCar.isInPitlane) then
-    onNewTyres(km)
+  if L.tyresReset(prevKm, km) and (myCar.isInPit or myCar.isInPitlane) then
+    if gameS() > ignoreResetUntil then
+      onTyreChange(km)
+      -- założony używany komplet: odczyt z gry może się spóźnić o klatkę
+      if gameS() <= ignoreResetUntil then km = { prevKm[1], prevKm[2], prevKm[3], prevKm[4] } end
+    else
+      -- tuż po naszym ustawieniu opon: gra je wyzerowała (albo jeszcze nie przyjęła) – ustaw jeszcze raz
+      for i = 0, 3 do pcall(physics.setTyresVirtualKM, 0, i, prevKm[i + 1] or 0) end
+      km = { prevKm[1], prevKm[2], prevKm[3], prevKm[4] }
+    end
   end
   prevKm = km
   if cur then
     cur.km = km
+    cur.w = wheelVals('tyreWear')
     -- komplet z parc fermé: w wyścigu nie nadpisujemy stanu z kwalifikacji
     local frozen = sesType == L.SES.RACE and rec.best and rec.best.set == cur.id
-    if myCar.isInPit and myCar.speedKmh < 1 and not frozen then
+    if stoppedInBox() and not frozen then
       local changed = not cur.ret
       if cur.ret then
         for i = 1, 4 do if math.abs((cur.ret[i] or 0) - km[i]) > 0.05 then changed = true end end
       end
-      if changed then cur.ret = km; markDirty() end
+      if changed then
+        cur.ret = km
+        cur.rw = cur.w
+        cur.fs = wheelVals('tyreFlatSpot')
+        markDirty()
+      end
     end
+    -- przebieg do przywrócenia po rozłączeniu: zapis co ok. 1 km
+    if math.abs(L.avgKm(km) - lastSavedAvg) > 1 then markDirty() end
   end
+  -- wyjazd z alei: wybór z boksu przestaje obowiązywać
+  local inLane = myCar.isInPit or myCar.isInPitlane
+  if wasInPitlane and not inLane then plan = nil end
+  wasInPitlane = inLane
   -- nowy komplet ponad limit: trzymaj w boksie
-  if pendingNew and (myCar.isInPit or myCar.isInPitlane) then
-    if myCar.speedKmh > 2 then notify(T('limitHold'), 3, rgbm(1, 0.4, 0.3, 1)) end
+  if pendingNew and inLane then
+    if myCar.speedKmh > 2 then notify(T('limitHold'), 3, P.bad) end
     physics.forceUserBrakesFor(0.1, 1)
   end
 end
 
 -- Kwalifikacje: najlepsze okrążenie ----------------------------------------------
 
+local function setupModified()
+  local ok, tabs = pcall(ac.getSetupTabs)
+  if not ok or type(tabs) ~= 'table' then return false end
+  for _, t in ipairs(tabs) do if t.modified then return true end end
+  return false
+end
+
 pcall(ac.onLapCompleted, 0, function(_, lapTime, valid)
   if sesType ~= L.SES.QUALIFY or not rec or not cur then return end
   if L.isBetterLap(rec.best, lapTime, valid) then
-    rec.best = { set = cur.id, ms = lapTime, setup = setupNow(), ses = sesCode, c = cur.c }
+    local okIni, ini = pcall(ac.stringifyCurrentSetup, true, false)
+    rec.best = { set = cur.id, ms = lapTime, setup = setupNow(), ses = sesCode, c = cur.c,
+      ini = okIni and type(ini) == 'string' and ini or nil }
     markDirty()
-    log('najlepsze okrążenie ' .. L.formatLap(lapTime) .. ' na komplecie #' .. cur.id)
+    log('best lap ' .. L.formatLap(lapTime) .. ' on set #' .. cur.id)
+    if setupModified() then
+      notify(T('bestLap', L.formatLap(lapTime), cur.id) .. ' · ' .. T('bestUnsaved'), 10, P.warn)
+    else
+      notify(T('bestLap', L.formatLap(lapTime), cur.id), 6, P.ok)
+    end
   end
 end)
+
+-- Setup z kwalifikacji: zapis do pliku i do schowka -----------------------------------
+
+local function saveQualiSetup()
+  local ini = rec and rec.best and rec.best.ini
+  if not ini then msg = { text = T('noIni'), ok = false } return end
+  local ok, path = pcall(function()
+    local dir = ac.getFolder(ac.FolderID.UserSetups) .. '/' .. ac.getCarID(0) .. '/' .. ac.getTrackID()
+    local p = dir .. '/FRR_' .. L.slug(eventId()) .. '.ini'
+    ac.INIConfig.parse(ini, ac.INIFormat.Default):save(p)
+    return p
+  end)
+  local exists = false
+  if ok then
+    local okE, e = pcall(io.fileExists, path) -- luacheck: ignore 143
+    exists = okE and e == true
+  end
+  if exists then
+    msg = { text = T('saveOk', tostring(path):match('[^/\\]+$')), ok = true }
+  else
+    msg = { text = T('saveFail'), ok = false }
+  end
+  log('setup save: ' .. tostring(exists))
+end
+
+local function copyQualiSetup()
+  local ini = rec and rec.best and rec.best.ini
+  if not ini then msg = { text = T('noIni'), ok = false } return end
+  pcall(ui.setClipboardText, ini)
+  msg = { text = T('copied'), ok = true }
+end
 
 -- Wyścig: parc fermé i blokada setupu -----------------------------------------------
 
@@ -641,25 +1202,57 @@ local function raceRef()
   return rec.best
 end
 
-local function checkSetup()
-  race.setupDiff = {}
-  if cfg.SETUP_LOCK ~= 1 then return end
-  local ref = raceRef()
-  if not ref or not ref.setup then return end
-  race.setupDiff = L.setupDiff(ref.setup, setupNow(), cfg.FREE)
+-- Deszcz: kierowca na deszczowych, gdy pada (albo najlepsze okrążenie było na deszczowych).
+local function compoundFree()
+  if cfg.WET_FREE ~= 1 then return false end
+  if wetNow() and L.isWet(compoundNow(), cfg) then return true end
+  local pf = L.parcFermeSet(rec)
+  return pf ~= nil and L.isWet(pf.c, cfg)
 end
 
-local function applyParcFerme()
-  if cfg.PARC_FERME ~= 1 then return end
-  local pf = L.parcFermeSet(rec)
-  if not pf then
-    if not race.applied then notify(T('pfNone'), 6) end
-    race.applied = true
-    return
+-- Komplet parc fermé (nil = bez parc fermé: wyłączone, brak czasu albo deszcz).
+local function pfActive()
+  if cfg.PARC_FERME ~= 1 or compoundFree() then return nil end
+  return L.parcFermeSet(rec)
+end
+
+local function checkSetup()
+  race.setupDiff = {}
+  if cfg.SETUP_LOCK ~= 1 or sim.fixedSetup then return end
+  local ref = raceRef()
+  if not ref or not ref.setup then return end
+  local free = cfg.FREE
+  if compoundFree() then
+    free = { 'COMPOUND' }
+    for _, p in ipairs(cfg.FREE) do free[#free + 1] = p end
   end
-  for _, s in ipairs(rec.sets) do if s.id == pf.id then cur = s end end
+  race.setupDiff = L.setupDiff(ref.setup, setupNow(), free)
+  race.free = free
+  if rec.rs and rec.rs.d ~= #race.setupDiff and not rec.rs.pit then
+    rec.rs.d = #race.setupDiff
+    markDirty()
+  end
+end
+
+-- Komplet dla aktualnej mieszanki bez parc fermé (brak czasu z kwalifikacji, deszcz).
+local function ensureSet()
+  if cur and sameC(cur.c, compoundNow()) then return end
+  local old = cur
+  newSet(compoundNow(), kmNow(), true)
+  refundIfFresh(old)
+end
+
+local function applyParcFerme(pf)
+  local s = findSet(pf.id)
+  if s then
+    cur = s
+    plan = { kind = 'used', id = s.id, c = s.c }
+  end
   applyKm(pf.km)
-  if not race.applied then notify(T('pfApplied', pf.c, L.avgKm(pf.km)), 8, rgbm(0.6, 1, 0.6, 1)) end
+  if not race.applied then
+    notify(T('pfApplied', pf.c, L.avgKm(pf.km)), 8, P.ok)
+    markOn()
+  end
   race.applied = true
 end
 
@@ -670,33 +1263,42 @@ end
 local function updateRace()
   if not rec then return end
   checkSetup()
-  local pf = cfg.PARC_FERME == 1 and L.parcFermeSet(rec)
+  local pf = pfActive()
   if preStart() then
-    -- przed startem: opony z kwalifikacji (ponawiane, bo gra może je zresetować)
     if pf then
+      -- przed startem: opony z kwalifikacji (ponawiane, bo gra może je zresetować)
       local km = kmNow()
-      for i = 1, 4 do
-        if math.abs(km[i] - pf.km[i]) > 0.05 then applyParcFerme() break end
+      local differs = not race.applied
+      for i = 1, 4 do if math.abs(km[i] - pf.km[i]) > 0.05 then differs = true end end
+      if differs then applyParcFerme(pf) end
+    else
+      ensureSet()
+      if not race.info then
+        race.info = true
+        if compoundFree() then notify(T('wetOk', compoundNow()), 8, P.blue)
+        elseif cfg.PARC_FERME == 1 then notify(T('pfNone'), 6) end
       end
-    elseif not race.applied then
-      applyParcFerme()
+      race.applied = true
     end
   elseif not race.startHandled then
     race.startHandled = true
     -- dołączył (albo dane przyszły) długo po starcie: bez kar, opony z kwalifikacji tylko w boksie
     if sim.currentSessionTime > 15000 then
-      if pf and myCar.isInPit and myCar.speedKmh < 1 then applyParcFerme() end
+      if pf and stoppedInBox() then applyParcFerme(pf) else ensureSet() end
       race.applied = true
       return
     end
-    if pf then applyParcFerme() end
+    if pf then applyParcFerme(pf) else ensureSet() end
+    race.applied = true
     -- start: setup inny niż w kwalifikacjach albo zła mieszanka = start z alei
-    local wrongCompound = pf and compoundNow():upper() ~= tostring(pf.c):upper()
+    local wrongCompound = pf and not sameC(compoundNow(), pf.c)
     if (#race.setupDiff > 0 or wrongCompound) and not (myCar.isInPit or myCar.isInPitlane) then
       race.pitStart = true
+      rec.rs = { d = #race.setupDiff, pit = true }
+      markDirty()
       pcall(physics.teleportCarTo, 0, ac.SpawnSet.Pits, true)
       if pf then applyKm(pf.km) end
-      notify(T('setupPit'), 10, rgbm(1, 0.4, 0.3, 1))
+      notify(T('setupPit'), 10, P.bad)
       chat(string.format(T('chatSetupPit'), cfg.CHAT_PREFIX, ac.getDriverName(0)))
     end
   end
@@ -704,31 +1306,47 @@ end
 
 -- Sesje -----------------------------------------------------------------------------
 
+-- Ponowne połączenie w tej samej sesji: przywróć założony komplet i jego przebieg.
+local function tryRestore()
+  local on = rec.on
+  if not on or not on.id or not L.sameSession(on, sesCode, startEpoch()) then return false end
+  local s = findSet(on.id)
+  if not s then return false end
+  cur = s
+  applyKm(s.km)
+  if not (rec.best and rec.best.set == s.id) then s.ret = { s.km[1], s.km[2], s.km[3], s.km[4] } end
+  plan = { kind = 'used', id = s.id, c = s.c }
+  notify(T('restored', s.id), 6, P.ok)
+  return true
+end
+
 onRecordLoaded = function()
   if sesType == L.SES.RACE then
     race.applied = false
-    -- w wyścigu komplet z kwalifikacji nie jest nowy; bez czasu z kwalifikacji
-    -- kierowca dostaje nowe opony bez kary (liczone jako komplet, ale bez sprawdzania limitu)
-    if not L.parcFermeSet(rec) then
-      local c = compoundNow()
-      cur = { id = nextSetId(), c = c, km = kmNow(), ret = kmNow(), ses = sesCode }
-      rec.sets[#rec.sets + 1] = cur
-      markDirty()
+    if not preStart() and tryRestore() then
+      race.applied, race.startHandled, race.info = true, true, true
+      race.pitStart = rec.rs and rec.rs.pit or false
+      return
     end
+    rec.rs = { d = 0 }
+    markDirty()
     return
   end
-  -- trening/kwalifikacje: opony na starcie sesji to nowy komplet
-  if not cur and not pendingNew then onNewTyres(kmNow()) end
+  -- trening/kwalifikacje: po rozłączeniu ten sam komplet, inaczej opony na starcie sesji
+  if tryRestore() then return end
+  if not cur and not pendingNew then onTyreChange(kmNow()) end
 end
 
 local function resetSession()
   sesType = sim.raceSessionType or 0
   sesCode = L.SES_CODE[sesType] or '?'
   sesIndex = sim.currentSessionIndex or 0
-  cur, pendingNew, prevKm = nil, nil, kmNow()
-  race = { applied = false, pitStart = false, setupDiff = {}, startHandled = false }
+  cur, pendingNew, prevKm, plan = nil, nil, kmNow(), nil
+  race = { applied = false, pitStart = false, setupDiff = {}, startHandled = false, info = false }
   store.loadedFor = nil
   rec = nil
+  lastSavedAvg = -1
+  wasInPitlane = true
 end
 
 ac.onOnlineWelcome(function(_, config)
@@ -748,8 +1366,8 @@ pcall(ac.onTyresSetChange, 0, function()
 end)
 
 ac.onChatMessage(function(message, senderCarIndex)
-  local msg = tostring(message or '')
-  if senderCarIndex == -1 and msg:lower():find('you are now admin', 1, true) then
+  local m = tostring(message or '')
+  if senderCarIndex == -1 and m:lower():find('you are now admin', 1, true) then
     adminByChat = true
     pcall(ac.checkAdminPrivileges)
   end
@@ -776,40 +1394,282 @@ function script.update()
     trackTyres()
   end
   if sesType == L.SES.RACE and race.applied and not preStart() then trackTyres() end
+  if (sesType ~= L.SES.RACE or not preStart()) then handleKeys() end
   -- zapis: najwyżej co 5 s, gdy coś się zmieniło
   if store.dirty and gameS() - store.lastPut > 5 then saveRecord() end
 end
 
 -- Ekran ----------------------------------------------------------------------------------
 
-local function drawCentered(text, y, size, col)
-  local sz = ui.measureDWriteText(text, size)
-  local x = (sim.windowWidth - sz.x) / 2
-  ui.drawRectFilled(vec2(x - 14, y - 6), vec2(x + sz.x + 14, y + sz.y + 6), rgbm(0, 0, 0, 0.7), 6)
-  ui.dwriteDrawText(text, size, vec2(x, y), col)
+local function colOf(level) return P[level] or P.muted end
+
+local function compoundCol(c)
+  if L.isWet(c, cfg) then return P.blue end
+  local f = tostring(c):upper():sub(1, 1)
+  if f == 'S' then return P.bad elseif f == 'M' then return P.yellow elseif f == 'H' then return P.text end
+  return P.muted
+end
+
+-- napis wyśrodkowany w punkcie HUD (dy – przesunięcie w dół, przed skalą)
+local function banner(text, dy, size, color, bg)
+  local w, h = screen()
+  local k = look.scale or 1
+  size = size * k
+  local cx, y = w * look.x, h * look.y + dy * k
+  local ts = ui.measureDWriteText(text, size)
+  local pad = vec2(18 * k, 8 * k)
+  ui.drawRectFilled(vec2(cx - ts.x / 2 - pad.x, y - pad.y), vec2(cx + ts.x / 2 + pad.x, y + ts.y + pad.y),
+    bgA(bg or P.bg), 10 * k)
+  ui.dwriteDrawText(text, size, vec2(cx - ts.x / 2, y), color or P.text)
+  return ts.y + pad.y * 2
+end
+
+local function drawSetupWarning(dy)
+  local h = banner(T('setupBad'), dy, 24, P.bad)
+  dy = dy + h / (look.scale or 1) + 6
+  dy = dy + banner(T('setupBadInfo'), dy, 16, P.text) / (look.scale or 1) + 6
+  local rows = L.setupRows(raceRef().setup, spinnersNow(), race.free or cfg.FREE)
+  for i = 1, math.min(5, #rows) do
+    local r = rows[i]
+    dy = dy + banner(r.label .. ':  ' .. r.now .. '  →  ' .. r.want, dy, 15, P.big) / (look.scale or 1) + 2
+  end
+  if #rows > 5 then dy = dy + banner(T('moreRows', #rows - 5), dy, 13, P.muted) / (look.scale or 1) + 2 end
+  if #rows == 0 then
+    dy = dy + banner(string.format(T('setupBadList'), table.concat(race.setupDiff, ', ')), dy, 14, P.big)
+      / (look.scale or 1)
+  end
+  return dy + 10
+end
+
+-- Pasek wyboru na pitstop (wyścig, na torze)
+local function drawPitStrip(dy)
+  local w, h = screen()
+  local k = look.scale or 1
+  local list = pitChoices()
+  local p = effectivePlan()
+  local cx, y = w * look.x, h * look.y + dy * k
+  local title = T('pitStrip')
+  local ts = ui.measureDWriteText(title, 13 * k)
+  ui.dwriteDrawText(title, 13 * k, vec2(cx - ts.x / 2, y), P.muted)
+  y = y + ts.y + 6 * k
+  local n = math.min(4, #list)
+  if n == 0 then return dy + 40 end
+  -- pokaż okno 4 opcji wokół wybranej
+  local idx = 1
+  for i, ch in ipairs(list) do if L.sameChoice(ch, p) then idx = i end end
+  local first = math.max(1, math.min(idx - 1, #list - n + 1))
+  local cw, ch = 150 * k, 54 * k
+  local x0 = cx - (n * cw + (n - 1) * 8 * k) / 2
+  for j = 0, n - 1 do
+    local opt = list[first + j]
+    local sel = L.sameChoice(opt, p)
+    local p1 = vec2(x0 + j * (cw + 8 * k), y)
+    local p2 = p1 + vec2(cw, ch)
+    ui.drawRectFilled(p1, p2, bgA(sel and P.rowme or P.bg), 14 * k)
+    ui.drawRect(p1, p2, sel and P.gold or P.line, 14 * k, nil, sel and 2 or 1)
+    local s = opt.kind == 'used' and findSet(opt.id) or nil
+    local top = opt.kind == 'new' and T('newOpt', tostring(opt.c)) or T('usedOpt', tostring(s and s.c), opt.id)
+    ui.dwriteDrawText(top, 15 * k, p1 + vec2(12 * k, 8 * k), compoundCol(opt.c))
+    local sub = opt.kind == 'new' and T('pctFmt', 100) or (s and (T('leftWord') .. ' ' .. pctText(s)) or '')
+    local pc = opt.kind == 'new' and 100 or (s and L.setLeftPct(s))
+    ui.dwriteDrawText(sub, 13 * k, p1 + vec2(12 * k, 30 * k), colOf(L.pctLevel(pc)))
+  end
+  y = y + ch + 6 * k
+  local hint = T('pitStripHint', keyLabel(keys.prev, '['), keyLabel(keys.next, ']'))
+  local hs = ui.measureDWriteText(hint, 12 * k)
+  ui.dwriteDrawText(hint, 12 * k, vec2(cx - hs.x / 2, y), P.dim)
+  return dy + (y - (h * look.y + dy * k)) / k + 24
+end
+
+-- Rząd kompletu w panelu
+local function drawSetRow(o, width, s, canFit, k, curC)
+  local fitted = cur and cur.id == s.id
+  local rowH = 66 * k
+  if fitted then
+    ui.drawRectFilled(o, o + vec2(width, rowH), P.rowme)
+    ui.drawRectFilled(o, o + vec2(4 * k, rowH), P.gold)
+  end
+  local col = compoundCol(s.c)
+  local cc = o + vec2(28 * k, rowH / 2)
+  ui.drawCircle(cc, 15 * k, col, 24, 3 * k)
+  local letter = tostring(s.c):sub(1, 2)
+  local ls = ui.measureDWriteText(letter, 15 * k)
+  ui.dwriteDrawText(letter, 15 * k, cc - ls / 2, col)
+  local x = o.x + 56 * k
+  local pc = L.setLeftPct(s)
+  local title = T('setN', s.id)
+  ui.dwriteDrawText(title, 15 * k, vec2(x, o.y + 8 * k), P.text)
+  local tw = ui.measureDWriteText(title, 15 * k).x
+  ui.dwriteDrawText(T('leftWord'), 12 * k, vec2(x + tw + 8 * k, o.y + 10 * k), P.muted)
+  local lw = ui.measureDWriteText(T('leftWord'), 12 * k).x
+  ui.dwriteDrawText(pc and T('pctFmt', pc) or '-', 15 * k, vec2(x + tw + lw + 14 * k, o.y + 8 * k), colOf(L.pctLevel(pc)))
+  local names = L.text(lang, 'sesNames')
+  local sesName = ({ P = names[1], Q = names[2], R = names[3] })[s.ses] or ''
+  local info = string.format('%.1f km · %s', L.avgKm(s.ret or s.km), sesName)
+  if cfg.PARC_FERME == 1 and rec.best and rec.best.set == s.id and sesType ~= L.SES.RACE then
+    info = T('forRace') .. '   ' .. info
+  end
+  local inf = ui.measureDWriteText(info, 12 * k)
+  local barsRight = o.x + width - 120 * k
+  ui.dwriteDrawText(info, 12 * k, vec2(barsRight - inf.x, o.y + 10 * k), P.muted)
+  -- paski kół
+  local wp = L.setWheelsPct(s)
+  local flats = {}
+  for _, i in ipairs(L.flatWheels(s)) do flats[i] = true end
+  local wn = L.text(lang, 'wheelNames')
+  local bw = (barsRight - x - 18 * k) / 4
+  for i = 1, 4 do
+    local bx = x + (i - 1) * (bw + 6 * k)
+    local by = o.y + 32 * k
+    ui.dwriteDrawText(wn[i] .. (flats[i] and ' ●' or ''), 10 * k, vec2(bx, by), flats[i] and P.warn or P.dim)
+    local p1 = vec2(bx, by + 15 * k)
+    ui.drawRectFilled(p1, p1 + vec2(bw, 5 * k), P.bar, 3 * k)
+    if wp then ui.drawRectFilled(p1, p1 + vec2(bw * wp[i] / 100, 5 * k), colOf(L.pctLevel(wp[i])), 3 * k) end
+  end
+  -- przycisk / stan
+  local bx = o.x + width - 108 * k
+  if fitted then
+    ui.dwriteDrawText(T('fittedMark'), 13 * k, vec2(bx + 6 * k, o.y + rowH / 2 - 8 * k), P.ok)
+  elseif sameC(s.c, curC) and canFit then
+    local p1, sz = vec2(bx, o.y + 12 * k), vec2(100 * k, 42 * k)
+    ui.drawRectFilled(p1, p1 + sz, P.gold, 10 * k)
+    local fs = ui.measureDWriteText(T('fit'), 14 * k)
+    ui.dwriteDrawText(T('fit'), 14 * k, p1 + (sz - fs) / 2, P.onGold)
+    ui.setCursor(p1)
+    if ui.invisibleButton('frrfit' .. s.id, sz) then applyChoice({ kind = 'used', id = s.id }) end
+  elseif not sameC(s.c, curC) then
+    ui.dwriteDrawText(T('otherCompound'), 12 * k, vec2(bx + 6 * k, o.y + rowH / 2 - 8 * k), P.dim)
+  end
+  ui.drawRectFilled(o + vec2(0, rowH - 1), o + vec2(width, rowH), rgbm(1, 1, 1, 0.05))
+  local fw = L.flatWheels(s)
+  if #fw > 0 and fitted then
+    local where = {}
+    for _, i in ipairs(fw) do where[#where + 1] = wn[i] end
+    return rowH, T('flatspot', table.concat(where, ', '))
+  end
+  return rowH, nil
+end
+
+-- Panel kompletów w boksie (jak na makiecie, w stylu Pit Wall Crew)
+local function drawBoxPanel()
+  local w = screen()
+  local k = look.scale or 1
+  local width = 600 * k
+  local curC = compoundNow()
+  local list = {}
+  for _, s in ipairs(rec.sets) do list[#list + 1] = s end
+  table.sort(list, function(a, b)
+    local sa, sb = sameC(a.c, curC), sameC(b.c, curC)
+    if sa ~= sb then return sa end
+    return a.id < b.id
+  end)
+  local rows = math.min(6, #list)
+  local limits = L.parseCompoundLimits(cfg.TYRE_SETS_COMPOUNDS)
+  local tiles = {}
+  local total = L.setsLeft(rec.sets, cfg, sesCode, curC)
+  tiles[#tiles + 1] = { label = T('tileNew'), value = total and tostring(math.max(0, total)) or '∞', n = total }
+  local names = {}
+  for c in pairs(limits) do names[#names + 1] = c end
+  table.sort(names)
+  for _, c in ipairs(names) do
+    local _, per = L.setsLeft(rec.sets, cfg, sesCode, c)
+    tiles[#tiles + 1] = { label = c, value = tostring(math.max(0, per or 0)), n = per, c = c }
+    if #tiles >= 4 then break end
+  end
+  local canNew = L.newSetAllowed(rec.sets, cfg, sesCode, curC) and not (cur and L.isFresh(cur, rec.best))
+  local height = (60 + 62 + rows * 66 + 74 + 26 + (canNew and 52 or 0)) * k
+  local pos = vec2(w - width - 24 * k, 24 * k)
+  ui.transparentWindow('frrBoxPanel', pos, vec2(width, height), true, true, function()
+    ui.drawRectFilled(vec2(0, 0), vec2(width, height), bgA(P.bg), 18 * k)
+    ui.drawRect(vec2(0, 0), vec2(width, height), P.line, 18 * k, nil, 1)
+    local pad = 20 * k
+    local y = 16 * k
+    ui.dwriteDrawText(T('panelTitle'), 22 * k, vec2(pad, y), P.text)
+    local pill = 'FR Racing Rules'
+    local ps = ui.measureDWriteText(pill, 11 * k)
+    local pp = vec2(width - pad - ps.x - 26 * k, y + 4 * k)
+    ui.drawRectFilled(pp, pp + vec2(ps.x + 26 * k, ps.y + 8 * k), P.card, 99)
+    ui.drawCircleFilled(pp + vec2(11 * k, (ps.y + 8 * k) / 2), 3.5 * k, P.ok, 12)
+    ui.dwriteDrawText(pill, 11 * k, pp + vec2(20 * k, 4 * k), P.muted)
+    y = y + 44 * k
+    -- kafelki „ile nowych zostało”
+    local tw = (width - 2 * pad - (#tiles - 1) * 8 * k) / #tiles
+    for i, t in ipairs(tiles) do
+      local p1 = vec2(pad + (i - 1) * (tw + 8 * k), y)
+      ui.drawRectFilled(p1, p1 + vec2(tw, 54 * k), P.card, 14 * k)
+      ui.drawRect(p1, p1 + vec2(tw, 54 * k), P.line, 14 * k, nil, 1)
+      local ls = ui.measureDWriteText(t.label, 11 * k)
+      ui.dwriteDrawText(t.label, 11 * k, p1 + vec2((tw - ls.x) / 2, 6 * k), P.muted)
+      local vcol = t.c and compoundCol(t.c) or P.big
+      if t.n and t.n <= 0 then vcol = P.bad end
+      local vs = ui.measureDWriteText(t.value, 24 * k)
+      ui.dwriteDrawText(t.value, 24 * k, p1 + vec2((tw - vs.x) / 2, 22 * k), vcol)
+    end
+    y = y + 62 * k
+    local flatLine = nil
+    for i = 1, rows do
+      local rh, fl = drawSetRow(vec2(pad, y), width - 2 * pad, list[i], true, k, curC)
+      flatLine = flatLine or fl
+      y = y + rh
+    end
+    if canNew then
+      local p1, sz = vec2(pad, y + 8 * k), vec2(width - 2 * pad, 40 * k)
+      ui.drawRect(p1, p1 + sz, P.gold, 10 * k, nil, 1)
+      local t = T('newSetBtn', curC) .. ' · ' .. T('left', setsLeftText(curC))
+      local ts = ui.measureDWriteText(t, 14 * k)
+      ui.dwriteDrawText(t, 14 * k, p1 + (sz - ts) / 2, P.gold)
+      ui.setCursor(p1)
+      if ui.invisibleButton('frrnew', sz) then applyChoice({ kind = 'new' }) end
+      y = y + 52 * k
+    end
+    if flatLine then ui.dwriteDrawText(flatLine, 11 * k, vec2(pad, y + 4 * k), P.warn) end
+    y = y + 22 * k
+    local adv = vec2(pad, y)
+    local advH = 52 * k
+    ui.drawRectFilled(adv, adv + vec2(width - 2 * pad, advH), P.advice, 12 * k)
+    ui.drawRect(adv, adv + vec2(width - 2 * pad, advH), P.adviceLine, 12 * k, nil, 1)
+    ui.dwriteDrawTextClipped(T('panelHint', keyLabel(keys.prev, '['), keyLabel(keys.next, ']')), 12 * k,
+      adv + vec2(10 * k, 6 * k), adv + vec2(width - 2 * pad - 10 * k, advH - 6 * k), ui.Alignment.Start,
+      ui.Alignment.Start, true, P.text)
+    local pw = ui.measureDWriteText('powered by FR MODS', 10 * k)
+    ui.dwriteDrawText('powered by FR MODS', 10 * k, vec2(width - pad - pw.x, height - 18 * k), P.dim)
+  end)
 end
 
 function script.drawUI()
-  local y = sim.windowHeight * 0.18
-  if sesType == L.SES.RACE and #race.setupDiff > 0 and not race.pitStart then
-    drawCentered(T('setupBad'), y, 26, rgbm(1, 0.35, 0.25, 1))
-    drawCentered(T('setupBadInfo'), y + 44, 17, rgbm(1, 1, 1, 1))
-    drawCentered(string.format(T('setupBadList'), table.concat(race.setupDiff, ', ')), y + 76, 15, rgbm(1, 0.85, 0.5, 1))
-    y = y + 120
-  end
-  local pf = sesType == L.SES.RACE and cfg.PARC_FERME == 1 and L.parcFermeSet(rec)
-  if pf and (myCar.isInPit or preStart()) and compoundNow():upper() ~= tostring(pf.c):upper() then
-    drawCentered(T('pfWrongCompound', pf.c), y, 20, rgbm(1, 0.75, 0.3, 1))
-    y = y + 44
+  local dy = 0
+  local raceSes = sesType == L.SES.RACE
+  if raceSes and #race.setupDiff > 0 and not race.pitStart and raceRef() then dy = drawSetupWarning(dy) end
+  local pf = raceSes and rec and pfActive()
+  if pf and (myCar.isInPit or preStart()) and not sameC(compoundNow(), pf.c) then
+    dy = dy + banner(T('pfWrongCompound', pf.c), dy, 18, P.warn) / (look.scale or 1) + 10
   end
   if pendingNew then
-    drawCentered(T('limitReached', pendingNew.c), y, 20, rgbm(1, 0.6, 0.2, 1))
-    y = y + 44
+    dy = dy + banner(T('limitReached', pendingNew.c), dy, 18, P.warn) / (look.scale or 1) + 10
   end
-  if note.text and gameS() < note.untilS then drawCentered(note.text, y, 18, note.col) end
+  if note.text and gameS() < note.untilS then
+    dy = dy + banner(note.text, dy, 16, note.col) / (look.scale or 1) + 10
+  end
+  if rec and raceSes and race.applied and not preStart() and not stoppedInBox() then
+    local mm = pitMenuMismatch()
+    if mm then
+      dy = dy + banner(T('pitMenuBad', mm.menu, T('usedOpt', tostring(mm.set.c), mm.set.id)), dy, 16, P.warn)
+        / (look.scale or 1) + 10
+    end
+    if gameS() < planShownUntil or myCar.isInPitlane or mm then drawPitStrip(dy) end
+  end
+  if rec and look.panel and stoppedInBox() and (sesType >= 1 and sesType <= 3) and not (raceSes and preStart()) then
+    drawBoxPanel()
+  end
 end
 
 -- Okno kierowcy --------------------------------------------------------------------------
+
+local function wheelsText(s)
+  local wp = L.setWheelsPct(s)
+  if not wp then return '' end
+  return string.format(' (%d/%d/%d/%d)', wp[1], wp[2], wp[3], wp[4])
+end
 
 local function driverUI()
   ui.text(T('event', eventId()))
@@ -820,30 +1680,78 @@ local function driverUI()
   ui.text(T('session', names[sesType] or '?'))
   if store.state == 'none' then ui.textWrapped(T('storeOff')) end
   if store.state == 'badkey' then ui.textWrapped(T('storeBadKeyInfo')) end
-  if not rec then return end
-  if rec.best then ui.text(T('best', L.formatLap(rec.best.ms), tostring(rec.best.c))) else ui.text(T('noBest')) end
-  if sesType == L.SES.RACE then
-    local ref = raceRef()
-    local s = not ref and T('setupNoRef') or (#race.setupDiff == 0 and T('setupOk') or T('setupBadShort'))
-    ui.text(T('setupState', s))
-  end
-  ui.separator()
-  ui.text(T('sets'))
-  local c = compoundNow()
-  ui.text(T('left', setsLeftText(c)))
-  local canFit = myCar.isInPit and myCar.speedKmh < 1
-  for _, s in ipairs(rec.sets) do
-    local km = L.avgKm(s.ret or s.km)
-    local mark = (cur and cur.id == s.id) and T('current') or (s.ses or '')
-    ui.text(string.format(T('setRow'), s.id, tostring(s.c), km, mark))
-    if canFit and (not cur or cur.id ~= s.id) and tostring(s.c):upper() == c:upper() then
+  if rec then
+    if rec.best then ui.text(T('best', L.formatLap(rec.best.ms), tostring(rec.best.c))) else ui.text(T('noBest')) end
+    if sesType == L.SES.RACE then
+      local ref = raceRef()
+      local s = not ref and T('setupNoRef') or (#race.setupDiff == 0 and T('setupOk') or T('setupBadShort'))
+      ui.text(T('setupState', s))
+      if ref and #race.setupDiff > 0 then
+        ui.separator()
+        ui.text(T('restoreTitle'))
+        ui.columns(3, false)
+        ui.text(T('colItem')); ui.nextColumn(); ui.text(T('colNow')); ui.nextColumn(); ui.text(T('colWant'))
+        ui.nextColumn()
+        for _, r in ipairs(L.setupRows(ref.setup, spinnersNow(), race.free or cfg.FREE)) do
+          ui.text(r.label); ui.nextColumn(); ui.text(r.now); ui.nextColumn(); ui.text(r.want); ui.nextColumn()
+        end
+        ui.columns(1)
+      end
+    end
+    if rec.best and rec.best.ses == 'Q' and rec.best.ini then
+      if ui.button(T('saveSetup')) then saveQualiSetup() end
       ui.sameLine()
-      if ui.button(T('fit') .. '##' .. s.id) then fitUsedSet(s) end
+      if ui.button(T('copySetup')) then copyQualiSetup() end
+      if msg.text then ui.textWrapped(msg.text) end
+    end
+    ui.separator()
+    ui.text(T('sets'))
+    local c = compoundNow()
+    ui.text(T('left', setsLeftText(c)))
+    local canFit = stoppedInBox()
+    for _, s in ipairs(rec.sets) do
+      local mark = (cur and cur.id == s.id) and T('current') or (s.ses or '')
+      local line = string.format('#%d %s – %s %s%s · %.1f km (%s)', s.id, tostring(s.c), T('leftWord'), pctText(s),
+        wheelsText(s), L.avgKm(s.ret or s.km), mark)
+      if cfg.PARC_FERME == 1 and rec.best and rec.best.set == s.id and sesType ~= L.SES.RACE then
+        line = line .. ' ' .. T('forRaceTxt')
+      end
+      ui.text(line)
+      if canFit and (not cur or cur.id ~= s.id) and sameC(s.c, c) then
+        ui.sameLine()
+        if ui.button(T('fit') .. '##' .. s.id) then applyChoice({ kind = 'used', id = s.id }) end
+      end
+    end
+    if not canFit then ui.textWrapped(T('fitOnlyBox')) end
+    if pendingNew and #L.usedSetsFor(rec.sets, c) == 0 then ui.textWrapped(T('noUsed', c)) end
+    if sesType == L.SES.RACE then
+      ui.text(T('pitChip', choiceText(effectivePlan())))
+      for i, ch in ipairs(pitChoices()) do
+        if ui.button(choiceText(ch) .. '##plan' .. i) then plan = ch; planShownUntil = gameS() + 6 end
+        if i % 3 ~= 0 then ui.sameLine() end
+      end
+      ui.newLine()
     end
   end
-  if not canFit then ui.textWrapped(T('fitOnlyBox')) end
-  if pendingNew and #L.usedSetsFor(rec.sets, c) == 0 then ui.textWrapped(T('noUsed', c)) end
   ui.separator()
+  ui.text(T('keysInfo', keyLabel(keys.prev, '['), keyLabel(keys.next, ']')))
+  if keys.prev then pcall(keys.prev.control, keys.prev, vec2(120, 0)) end
+  ui.sameLine()
+  if keys.next then pcall(keys.next.control, keys.next, vec2(120, 0)) end
+  ui.separator()
+  ui.text(T('look'))
+  if ui.checkbox(T('showPanel'), look.panel) then look.panel = not look.panel end
+  if ui.checkbox(T('plain'), look.plain) then look.plain = not look.plain end
+  local v = ui.slider('##frrx', look.x * 100, 5, 95, T('posX') .. ': %.0f%%')
+  if type(v) == 'number' and v ~= look.x * 100 then look.x = v / 100 end
+  v = ui.slider('##frry', look.y * 100, 2, 95, T('posY') .. ': %.0f%%')
+  if type(v) == 'number' and v ~= look.y * 100 then look.y = v / 100 end
+  v = ui.slider('##frrs', look.scale * 100, 50, 200, T('scale') .. ': %.0f%%')
+  if type(v) == 'number' and v ~= look.scale * 100 then look.scale = v / 100 end
+  if ui.button(T('resetLook')) then
+    look.x, look.y, look.scale = LOOK_DEFAULT.x, LOOK_DEFAULT.y, LOOK_DEFAULT.scale
+  end
+  ui.sameLine()
   if ui.button(T('lang', lang)) then lang = lang == 'PL' and 'EN' or 'PL' end
 end
 
@@ -855,17 +1763,33 @@ local function adminUI()
   adminList.lastDraw = gameS()
   if ui.button(T('refresh')) or opened then loadAdminList() end
   ui.text(T('drivers', #adminList.items))
+  local states = L.text(lang, 'admSetup')
   for _, r in ipairs(adminList.items) do
     local pf = L.parcFermeSet(r)
-    ui.textWrapped(string.format(T('drvRow'), tostring(r.name), r.best and L.formatLap(r.best.ms) or '-',
-      pf and tostring(pf.c) or '-', pf and L.avgKm(pf.km) or 0, #(r.sets or {})))
+    local pfs = ''
+    for _, s in ipairs(pf and r.sets or {}) do
+      if s.id == pf.id then
+        local p = L.setLeftPct(s)
+        pfs = p and T('pctFmt', p) or string.format('%.1f km', L.avgKm(pf.km))
+      end
+    end
+    ui.textWrapped(string.format(T('admRow'), tostring(r.name), r.best and L.formatLap(r.best.ms) or '-',
+      pf and tostring(pf.c) or '-', pfs, #(r.sets or {}), states[L.raceSetupState(r)] or '-'))
+  end
+  local pit = L.pitStartList(adminList.items)
+  ui.separator()
+  local list = #pit > 0 and table.concat(pit, ', ') or T('noneWord')
+  ui.textWrapped(T('admPit', list))
+  if ui.button(T('admCopy')) then
+    pcall(ui.setClipboardText, string.format(T('admPit'), list))
+    msg = { text = T('admCopied'), ok = true }
   end
 end
 
 ui.registerOnlineExtra(ui.Icons.Settings, T('winTitle'), nil, driverUI, nil, ui.OnlineExtraFlags.Tool,
-  ui.WindowFlags.None, vec2(420, 520))
+  ui.WindowFlags.None, vec2(480, 640))
 ui.registerOnlineExtra(ui.Icons.Settings, T('adminTitle'), function() return isAdmin() end, adminUI, nil,
-  ui.OnlineExtraFlags.Tool, ui.WindowFlags.None, vec2(480, 520))
+  ui.OnlineExtraFlags.Tool, ui.WindowFlags.None, vec2(520, 520))
 
 resetSession()
 log('v' .. VERSION .. ' start')
