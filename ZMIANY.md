@@ -1,5 +1,16 @@
 # Zmiany
 
+## 0.2.0
+
+### Nowe funkcje
+- Wspólna baza autora ustawiona domyślnie – inny serwer wpisuje tylko swój klucz (`STORE_KEY`).
+- Klucze serwerów: każdy serwer ma osobne dane; strona `/admin` bazy do wydawania i wyłączania kluczy.
+- Baza przeniesiona na D1 (wyższe darmowe limity zapisów); nadal można postawić własną.
+- Komunikat o złym kluczu bazy w oknie kierowcy.
+
+### Poprawki
+- Panel admina odświeża listę kierowców tylko przy otwarciu i po kliknięciu „Odśwież” (wcześniej co 30 s, co zużywało limit bazy).
+
 ## 0.1.0
 
 ### Nowe funkcje
